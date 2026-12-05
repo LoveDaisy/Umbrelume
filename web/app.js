@@ -3,7 +3,9 @@ import {checkParameters,draw,pixelMap,sample} from './kernel.js';
 const $=id=>document.getElementById(id);
 const canvas=$('moon'),ctx=canvas.getContext('2d',{willReadFrequently:true});
 const worker=new Worker(new URL('./worker.js',import.meta.url),{type:'module'});
-const state={preset:'opac',du:300,aod:.013,rh:.5,ev:8,x_m:2860000,y_m:0};
+const defaults={preset:'opac',du:300,aod:.013,rh:.5,ev:8,x_m:2860000,y_m:0};
+const state={...defaults};
+let fromWonderloom=false,urlSyncEnabled=false,urlTimer;
 let manifest,common,field,map,mapDirty=false,active=null,pending=null,sequence=0,latest=0,fatal=false;
 let readyResolve,readyReject;
 const ready=new Promise((resolve,reject)=>{readyResolve=resolve;readyReject=reject;});
@@ -20,11 +22,65 @@ function fail(message) {
   active=pending=null;readyReject(new Error(message));worker.terminate();
 }
 
+function checkDisplay(next) {
+  const limit=9000000-manifest.moon_radius_m;
+  if(!Number.isFinite(next.ev)||next.ev<-4||next.ev>20||!Number.isFinite(next.x_m)||!Number.isFinite(next.y_m)||Math.hypot(next.x_m,next.y_m)>limit+1e-6)throw new Error('Display parameters outside supported domain');
+}
+
+function readUrl() {
+  const params=new URLSearchParams(window.location.search);
+  fromWonderloom=params.get('from')==='wonderloom';
+  $('wonderloom-return').hidden=!fromWonderloom;
+  const number=key=>{
+    const text=params.get(key)?.trim()??'';
+    return /^[+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?$/i.test(text)?Number(text):NaN;
+  };
+  for(const key of ['preset','du','aod','rh']) {
+    if(!params.has(key))continue;
+    // Retain inactive AOD/RH for a later OPAC switch. The kernel's fixed presets
+    // ignore them, exactly as for demo.update; they never scale a calibrated event.
+    let value=key==='preset'?params.get(key):number(key);
+    // RH accepts either 50..99 percent or .50...99 fraction; URLs emit percent.
+    if(key==='rh'&&value>=50&&value<=99)value/=100;
+    const candidate={...state,[key]:value};
+    try {checkParameters(manifest,candidate);state[key]=value;} catch {/* Ignore invalid URL input. */}
+  }
+  const ev=number('ev');
+  try {checkDisplay({...state,ev});state.ev=ev;} catch {/* Keep the default exposure. */}
+  const position={x_m:state.x_m,y_m:state.y_m},limit=9000000-manifest.moon_radius_m;
+  for(const [key,param] of [['x_m','x_km'],['y_m','y_km']]) {
+    const value=number(param)*1000;
+    if(Number.isFinite(value)&&Math.abs(value)<=limit)position[key]=value;
+  }
+  // A jointly out-of-disk pair falls back together; never clamp a shared experiment.
+  try {checkDisplay({...state,...position});Object.assign(state,position);} catch {/* Keep default position. */}
+}
+
+function syncUrl() {
+  if(!urlSyncEnabled)return;
+  clearTimeout(urlTimer);
+  urlTimer=setTimeout(()=>{
+    const params=new URLSearchParams();
+    if(fromWonderloom)params.set('from','wonderloom');
+    for(const key of ['preset','du','aod','rh','ev','x_m','y_m']) {
+      if(state[key]===defaults[key])continue;
+      const name=key==='x_m'?'x_km':key==='y_m'?'y_km':key;
+      const value=key==='rh'?state[key]*100:key.endsWith('_m')?state[key]/1000:state[key];
+      params.set(name,String(value));
+    }
+    const url=new URL(window.location.href);url.search=params.toString();
+    history.replaceState(history.state,'',url);
+  },250);
+}
+
 function labels() {
   for(const key of ['du','aod','rh','ev']) {
-    const value=state[key];
-    $(key).value=key==='aod'?Math.round(value*1000):key==='rh'?Math.round(value*100):value;
-    $(`${key}-value`).textContent=key==='du'?`${value} DU`:key==='aod'?value.toFixed(3):key==='rh'?`${Math.round(value*100)}%`:`${value>=0?'+':''}${value.toFixed(1).replace('.0','')} EV`;
+    const value=state[key],sliderValue=key==='aod'?Number((value*1000).toPrecision(15)):key==='rh'?Number((value*100).toPrecision(15)):value;
+    // URL/API precision is not restricted to slider steps. Show it faithfully;
+    // a subsequent slider gesture returns to that control's normal UI step.
+    $(key).step=Number(sliderValue.toFixed(key==='ev'?1:0))===sliderValue?(key==='ev'?'.1':'1'):'any';
+    $(key).value=sliderValue;
+    $(`${key}-value`).textContent=key==='du'?`${value} DU`:key==='aod'?(Number(value.toFixed(3))===value?value.toFixed(3):String(value)):key==='rh'?`${sliderValue}%`:`${value>=0?'+':''}${value} EV`;
   }
   $('preset').value=state.preset;
   const preset=manifest?.presets[state.preset],scalable=state.preset==='opac'||state.preset==='opac-ft';
@@ -75,7 +131,7 @@ function update(parameters={}) {
   if(Object.keys(parameters).some(key=>!['preset','du','aod','rh'].includes(key)))throw new Error('Unknown physical parameter');
   const merged={preset:state.preset,du:state.du,aod:state.aod,rh:state.rh,...parameters};
   checkParameters(manifest,merged);
-  Object.assign(state,merged);labels();
+  Object.assign(state,merged);labels();syncUrl();
   const id=++sequence;latest=id;
   // Bounded queue: one executing request and one latest pending request.
   if(pending)pending.resolve({superseded:true,id:pending.id});
@@ -84,11 +140,11 @@ function update(parameters={}) {
 }
 
 function display(values={}) {
-  const next={...state,...values},limit=9000000-manifest.moon_radius_m;
-  if(!Number.isFinite(next.ev)||next.ev<-4||next.ev>20||!Number.isFinite(next.x_m)||!Number.isFinite(next.y_m)||Math.hypot(next.x_m,next.y_m)>limit+1e-6)throw new Error('Display parameters outside supported domain');
+  const next={...state,...values};
+  checkDisplay(next);
   if(state.x_m!==next.x_m||state.y_m!==next.y_m)mapDirty=true;
   state.ev=next.ev;state.x_m=next.x_m;state.y_m=next.y_m;
-  labels();return paint();
+  labels();syncUrl();return paint();
 }
 
 worker.onerror=event=>fail(event.message);
@@ -96,6 +152,7 @@ worker.onmessage=({data:message})=>{
   if(message.type==='error'){fail(message.error);return;}
   if(message.type==='ready') {
     manifest=message.manifest;common=message.common;
+    readUrl();
     $('preset').replaceChildren(...Object.entries(manifest.presets).map(([key,preset])=>{
       const option=document.createElement('option');option.value=key;
       option.textContent=key==='opac'?'OPAC 双层文献先验':key==='opac-ft'?'OPAC 仅自由对流层':key==='none'?'分子大气（无气溶胶）':`${preset.provenance.event}（已拟合）`;
@@ -106,7 +163,7 @@ worker.onmessage=({data:message})=>{
     $('umbra-label').setAttribute('y',-umbra-350);$('penumbra-label').setAttribute('y',-penumbra-350);
     $('version').textContent=`模型 v${manifest.software_version}；资产 schema ${manifest.schema_version}；${(manifest.data_bytes/2**20).toFixed(2)} MiB。首次完整预载后才开放状态切换。`;
     map=pixelMap(common.radius,manifest.moon_radius_m,state.x_m,state.y_m);
-    update().then(()=>{$('controls').disabled=false;labels();readyResolve();}).catch(error=>fail(error.message));
+    update().then(()=>{urlSyncEnabled=true;$('controls').disabled=false;labels();readyResolve();}).catch(error=>fail(error.message));
     return;
   }
   if(message.type!=='field'||!active||message.id!==active.id)return;
@@ -123,13 +180,15 @@ worker.onmessage=({data:message})=>{
 };
 
 for(const key of ['preset','du','aod','rh'])$(key).addEventListener('input',()=>{
+  if(key!=='preset')$(key).step='1';
   const value=key==='preset'?$(key).value:Number($(key).value)/(key==='aod'?1000:key==='rh'?100:1);
   update({[key]:value}).catch(error=>fail(error.message));
 });
-$('ev').addEventListener('input',()=>display({ev:Number($('ev').value)}));
+$('ev').addEventListener('input',()=>{$('ev').step='.1';display({ev:Number($('ev').value)});});
 $('reset').addEventListener('click',()=>{
-  display({ev:8,x_m:2860000,y_m:0});
-  update({preset:'opac',du:300,aod:.013,rh:.5}).catch(error=>fail(error.message));
+  const {preset,du,aod,rh,ev,x_m,y_m}=defaults;
+  display({ev,x_m,y_m});
+  update({preset,du,aod,rh}).catch(error=>fail(error.message));
 });
 document.querySelector('.readout').addEventListener('toggle',readout);
 

@@ -10,7 +10,7 @@
   <script type="module" src="./app.js"></script>
 </head>
 <body>
-  <header><h1>月食的颜色</h1><p>穿过地球边缘，抵达月面的光。</p></header>
+  <header><a id="wonderloom-return" href="https://wonderloom.space/projects/umbrelume/" hidden>← Wonderloom</a><h1>月食的颜色</h1><p>穿过地球边缘，抵达月面的光。</p></header>
   <main>
     <section class="observation" aria-labelledby="screen-label">
       <div class="screen">
@@ -50,6 +50,11 @@
     <ul><li>浏览器为解读出口之一，核心求解以仓 CI 为准。</li><li>现象呈现，非精度认证/预测。</li><li>散射入射光等现象模型本身不含。</li></ul>
     <p>月盘是中性接收屏，不含月壤纹理或 BRDF；颜色按明视觉 CIE 1931 计算。全场共用太阳白点和曝光，高光按共同通道压缩；显示像素不是照度计。二维位置、臭氧 0–600 DU、FT 参考 AOD 0–0.2、RH 50–99% 是本站交互域，不是核心全部合法参数域。</p>
     <p><a href="./SOURCES.md">数据来源与逐源许可状态</a> · <a href="./LICENSE.txt">代码许可</a> · <a href="./manifest.json">资产合同与输入指纹</a></p>
+    <!-- Shareable URL: preset, du, aod, rh (50..99 percent or 0.50..0.99 fraction),
+         ev, x_km, y_km. Invalid entries retain defaults; jointly out-of-disk x/y
+         retain the default position. Fixed presets ignore AOD/RH in the physics,
+         but retain the settings for a later switch back to OPAC.
+         Control changes replace the URL after 250 ms; RH is emitted as percent. -->
     <p id="version"></p>
   </footer>
 </body>

@@ -13,7 +13,7 @@ from eclipse.transport import Geometry, receiver_quadrature
 from tools.export_web_demo import (
     MAX_DATA_BYTES, export_site, pack_arrays, preset_columns, radius_grid, sha256,
 )
-from validation.check_web_demo import buffer_inventory, compare, parameter_cases
+from validation.check_web_demo import QuietHandler, await_ready, buffer_inventory, compare, parameter_cases
 
 
 @pytest.fixture(scope='module')
@@ -165,3 +165,217 @@ def test_workflow_failure_blocks_deploy_and_all_core_changes_are_covered():
             if 'uses' in step:
                 action, revision = step['uses'].split('@')
                 assert len(revision) == 40 and all(c in '0123456789abcdef' for c in revision), action
+
+
+@pytest.fixture(scope='module')
+def web_browser(exported):
+    """Optional real-app tests; enable with uv sync --group web + playwright install chromium."""
+    from functools import partial
+    from http.server import ThreadingHTTPServer
+    import threading
+
+    playwright = pytest.importorskip('playwright.sync_api')
+    site, _ = exported
+    with playwright.sync_playwright() as p:
+        if not Path(p.chromium.executable_path).exists():
+            pytest.skip('Playwright Chromium not installed')
+        browser = p.chromium.launch()
+        server = ThreadingHTTPServer(('127.0.0.1', 0), partial(QuietHandler, directory=str(site.parent)))
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            yield browser, f'http://127.0.0.1:{server.server_port}/{site.name}/'
+        finally:
+            browser.close()
+            server.shutdown()
+            server.server_close()
+            thread.join()
+
+
+@pytest.fixture
+def web_page(web_browser):
+    browser, url = web_browser
+    page = browser.new_page(viewport={'width': 1280, 'height': 900})
+    errors = []
+    page.on('pageerror', lambda error: errors.append(str(error)))
+    page.add_init_script('''
+        window.urlReplacements=[];
+        const replace=history.replaceState.bind(history);
+        history.replaceState=(...args)=>{urlReplacements.push(String(args[2]));return replace(...args);};
+    ''')
+    try:
+        yield page, url
+        assert errors == []
+    finally:
+        page.context.close()
+
+
+WEB_DEFAULTS = dict(preset='opac', du=300, aod=.013, rh=.5, ev=8, x_m=2860000, y_m=0)
+
+
+def open_experiment(web_page, query):
+    page, url = web_page
+    page.goto(url+query)
+    await_ready(page)
+    assert page.locator('#status').inner_text() == ''
+    assert page.locator('#controls').is_enabled()
+    return page
+
+
+@pytest.mark.parametrize(('query', 'changed'), [
+    ('', {}),
+    ('?preset=opac&du=0&x_km=2860&ev=12', dict(du=0, ev=12)),
+    ('?preset=none&du=300&x_km=0&ev=14', dict(preset='none', x_m=0, ev=14)),
+    ('?preset=opac-ft&du=175&aod=0.03&rh=85&ev=-4&x_km=-1000&y_km=2000',
+     dict(preset='opac-ft', du=175, aod=.03, rh=.85, ev=-4, x_m=-1000000, y_m=2000000)),
+    ('?du=600&aod=0.2&rh=0.99&ev=20&x_km=0&y_km=-7000',
+     dict(du=600, aod=.2, rh=.99, ev=20, x_m=0, y_m=-7000000)),
+    ('?aod=0&rh=50', dict(aod=0)),
+    ('?aod=.001&rh=0.5', dict(aod=.001)),
+    ('?rh=99', dict(rh=.99)),
+    ('?preset=missing&du=601&aod=0.201&rh=100&ev=21&x_km=9000&y_km=-9000', {}),
+    ('?preset=__proto__&du=-1&aod=-0.1&rh=0.49&ev=-4.1', {}),
+    ('?du=NaN&aod=Infinity&rh=nonsense&ev=NaN&x_km=Infinity&y_km=NaN', {}),
+    ('?du=&aod=%20&rh=&ev=&x_km=&y_km=', {}),
+    ('?du=0x10&aod=.0001&rh=1&ev=hello&x_km=1km', {}),
+    ('?du=175&aod=bad&rh=85&ev=12&x_km=0&y_km=bad', dict(du=175, rh=.85, ev=12, x_m=0)),
+    ('?rh=49', {}),
+    ('?rh=.995', {}),
+    ('?x_km=6000&y_km=6000', {}),  # Each coordinate fits; the whole moon does not.
+    ('?preset=none&aod=0.2&rh=99&du=0', dict(preset='none', du=0, aod=.2, rh=.99)),
+])
+def test_url_startup_parameters(web_page, query, changed):
+    page = open_experiment(web_page, query)
+    expected = {**WEB_DEFAULTS, **changed}
+    assert page.evaluate('demo.state') == expected
+    assert page.locator('#preset').input_value() == expected['preset']
+    assert float(page.locator('#ev').input_value()) == expected['ev']
+    assert float(page.locator('#rh').input_value()) == expected['rh']*100
+    assert page.locator('#moon-marker').get_attribute('cx') == str(expected['x_m']//1000)
+
+
+def test_url_calibrated_preset_ignores_aerosol_overrides(web_page, exported):
+    from urllib.parse import urlencode
+    _, manifest = exported
+    preset = next(key for key in manifest['presets'] if key.startswith('calibrated:'))
+    page = open_experiment(web_page, '?'+urlencode(dict(preset=preset, du=0, aod=.2, rh=99)))
+    assert page.evaluate('demo.state') == {**WEB_DEFAULTS, 'preset': preset, 'du': 0, 'aod': .2, 'rh': .99}
+    assert page.locator('#aod').is_disabled()
+    assert page.locator('#rh').is_disabled()
+    assert '已拟合' in page.locator('#identity').inner_text()
+    transmission = page.evaluate('Array.from(demo.field.transmission)')
+    open_experiment(web_page, '?'+urlencode(dict(preset=preset, du=0)))
+    assert page.evaluate('Array.from(demo.field.transmission)') == transmission
+
+
+def test_url_position_at_whole_moon_domain_boundary(web_page, exported):
+    _, manifest = exported
+    limit = 9000000-manifest['moon_radius_m']
+    page = open_experiment(web_page, f'?x_km=0&y_km={limit/1000}')
+    assert page.evaluate('demo.state.y_m') == pytest.approx(limit)
+    assert page.evaluate('demo.state.x_m') == 0
+
+
+@pytest.mark.parametrize('source', [None, 'wonderloom', 'other', 'https://evil.example',
+                                    '//evil.example', 'Wonderloom', 'wonderloom/'])
+def test_url_return_link_allowlist_and_sync(web_page, source):
+    from urllib.parse import parse_qs, urlencode, urlsplit
+    query = '' if source is None else '?'+urlencode({'from': source})
+    page = open_experiment(web_page, query)
+    link = page.locator('header a:visible')
+    if source == 'wonderloom':
+        assert link.count() == 1
+        assert link.inner_text() == '← Wonderloom'
+        assert link.get_attribute('href') == 'https://wonderloom.space/projects/umbrelume/'
+        page.set_viewport_size({'width': 390, 'height': 844})
+        assert link.is_visible()
+        assert page.evaluate('document.documentElement.scrollWidth<=innerWidth')
+    else:
+        assert link.count() == 0
+    page.locator('#ev').fill('12')
+    page.wait_for_function('urlReplacements.length===1')
+    actual = parse_qs(urlsplit(page.url).query)
+    assert actual == ({'from': ['wonderloom'], 'ev': ['12']} if source == 'wonderloom' else {'ev': ['12']})
+
+
+@pytest.mark.parametrize('source', ['', '?from=wonderloom'])
+def test_url_debounced_sync_roundtrip_and_reset(web_page, source):
+    from urllib.parse import parse_qs, urlsplit
+    page = open_experiment(web_page, source+'#experiment')
+    page.evaluate('''()=>{
+        history.replaceState({marker:42},'',location.href);
+        urlReplacements.length=0;
+        for(let du=100;du<=120;du++) {
+            document.querySelector('#du').value=du;
+            document.querySelector('#du').dispatchEvent(new Event('input'));
+        }
+        for(const [id,value] of [['preset','opac-ft'],['aod','30'],['rh','85'],['ev','12']]) {
+            const control=document.getElementById(id);control.value=value;
+            control.dispatchEvent(new Event('input'));
+        }
+        document.querySelector('#moon').dispatchEvent(new KeyboardEvent('keydown',{key:'ArrowRight'}));
+    }''')
+    assert page.evaluate('urlReplacements.length') == 0  # Not one call per input event.
+    page.wait_for_function('urlReplacements.length===1')
+    expected = {**WEB_DEFAULTS, 'preset': 'opac-ft', 'du': 120, 'aod': .03, 'rh': .85, 'ev': 12, 'x_m': 2910000}
+    assert page.evaluate('demo.state') == expected
+    parsed = urlsplit(page.url)
+    assert parsed.path == urlsplit(web_page[1]).path and parsed.fragment == 'experiment'
+    assert page.evaluate('history.state') == {'marker': 42}
+    assert parse_qs(parsed.query) == {
+        **({'from': ['wonderloom']} if source else {}), 'preset': ['opac-ft'], 'du': ['120'],
+        'aod': ['0.03'], 'rh': ['85'], 'ev': ['12'], 'x_km': ['2910'],
+    }
+    page.wait_for_timeout(350)
+    assert page.evaluate('urlReplacements.length') == 1
+    page.reload()
+    await_ready(page)
+    assert page.evaluate('demo.state') == expected
+    page.locator('#reset').click()
+    page.wait_for_function('urlReplacements.length===1')
+    assert page.evaluate('demo.state') == WEB_DEFAULTS
+    assert page.url == web_page[1]+source+'#experiment'
+
+
+def test_url_fractional_values_match_controls_and_readouts(web_page):
+    page = open_experiment(web_page, '?du=175.4&aod=.00149&rh=.504&ev=8.04')
+    assert page.evaluate('demo.state') == {**WEB_DEFAULTS, 'du': 175.4, 'aod': .00149, 'rh': .504, 'ev': 8.04}
+    for key, value, label in [('du', 175.4, '175.4 DU'), ('aod', 1.49, '0.00149'),
+                              ('rh', 50.4, '50.4%'), ('ev', 8.04, '+8.04 EV')]:
+        assert float(page.locator('#'+key).input_value()) == value
+        assert page.locator('#'+key+'-value').inner_text() == label
+    # A subsequent native slider gesture restores the normal UI step, including
+    # the minimum positive AOD. It must not generate a fatal sub-step value.
+    page.locator('#aod').fill('0.4')
+    page.wait_for_function('demo.state.aod===0 && demo.queue.active===null')
+    assert page.locator('#aod').get_attribute('step') == '1'
+    assert page.locator('#status').inner_text() == ''
+    assert page.locator('#controls').is_enabled()
+
+
+@pytest.mark.parametrize('fixed', ['none', 'calibrated'])
+def test_url_fixed_preset_retains_inactive_settings_across_reload(web_page, exported, fixed):
+    _, manifest = exported
+    if fixed == 'calibrated':
+        fixed = next(key for key in manifest['presets'] if key.startswith('calibrated:'))
+    page = open_experiment(web_page, '?aod=.03&rh=85')
+    page.locator('#preset').select_option(fixed)
+    page.wait_for_function('urlReplacements.length===1')
+    expected = {**WEB_DEFAULTS, 'preset': fixed, 'aod': .03, 'rh': .85}
+    assert page.evaluate('demo.state') == expected
+    page.reload()
+    await_ready(page)
+    assert page.evaluate('demo.state') == expected
+    page.locator('#preset').select_option('opac')
+    page.wait_for_function('demo.state.preset==="opac" && demo.queue.active===null')
+    assert page.evaluate('demo.state') == {**expected, 'preset': 'opac'}
+    transmission = page.evaluate('Array.from(demo.field.transmission)')
+    open_experiment(web_page, '?aod=.03&rh=85')
+    assert page.evaluate('Array.from(demo.field.transmission)') == transmission
+
+
+def test_default_startup_does_not_rewrite_url(web_page):
+    page = open_experiment(web_page, '')
+    page.wait_for_timeout(350)
+    assert page.url == web_page[1]
+    assert page.evaluate('urlReplacements.length') == 0
