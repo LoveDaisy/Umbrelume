@@ -4,52 +4,158 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
   <meta name="color-scheme" content="dark">
-  <meta name="description" content="在月食的光谱中，看见大气留下的颜色。生产 Python 模型的交互解读出口。">
-  <title>Umbrelume 月食光照</title>
+  <meta name="description" content="在月食的光谱中，看见地球大气留下的颜色。基于物理光谱求解模型的交互演示。">
+  <title>Umbrelume · 月食的颜色</title>
   <link rel="stylesheet" href="./styles.css">
   <script type="module" src="./app.js"></script>
 </head>
 <body>
-  <header><a id="wonderloom-return" href="https://wonderloom.space/projects/umbrelume/" hidden>← Wonderloom</a><h1>月食的颜色</h1><p>穿过地球边缘，抵达月面的光。</p></header>
+  <header>
+    <a id="wonderloom-return" href="https://wonderloom.space/projects/umbrelume/" hidden>← Wonderloom</a>
+    <div class="header-row">
+      <div>
+        <h1>月食的颜色</h1>
+        <p>穿过地球大气边缘，抵达月面的真实光谱与色彩。</p>
+      </div>
+    </div>
+    <nav class="presets-bar" aria-label="精选场景">
+      <span class="presets-label">精选场景</span>
+      <div id="scene-chips" class="chips"></div>
+    </nav>
+  </header>
+
   <main>
     <section class="observation" aria-labelledby="screen-label">
       <div class="screen">
-        <canvas id="moon" width="560" height="560" tabindex="0" aria-label="中性月面屏；拖动或使用方向键改变月心位置"></canvas>
+        <canvas id="moon" width="560" height="560" tabindex="0" aria-label="月面光照显示画布；拖动或使用方向键改变月心位置"></canvas>
         <p id="status" role="status" aria-live="polite">正在加载光谱与求积表…</p>
       </div>
-      <div class="screen-caption"><span id="screen-label">中性月面屏</span><span id="position">月心距影轴 2860 km</span></div>
-      <p class="hint">拖动月盘或影区导航器移动月心；聚焦后可用方向键，Shift 加速。</p>
-      <details class="readout"><summary>读回月心光谱</summary><p id="photometry"></p><div class="table-scroll"><table><caption>SI 光谱，不受曝光影响</caption><thead><tr><th scope="col">波长 / nm</th><th scope="col">E / W m⁻² nm⁻¹</th><th scope="col">E / F</th></tr></thead><tbody id="spectra"></tbody></table></div></details>
-    </section>
-    <aside aria-label="大气与显示参数">
-      <fieldset id="controls" disabled>
-        <legend>改变这束光</legend>
-        <label for="preset">气溶胶状态</label>
-        <select id="preset"><option value="opac">OPAC 双层文献先验</option></select>
-        <p id="identity" class="identity"></p>
-        <div class="control"><label for="du">臭氧柱量 <output id="du-value" for="du">300 DU</output></label><input id="du" type="range" min="0" max="600" step="1" value="300"></div>
-        <div class="control"><label for="aod">FT 参考 AOD₅₅₀ <output id="aod-value" for="aod">0.013</output></label><input id="aod" type="range" min="0" max="200" step="1" value="13"><p>50% RH 的垂直参考值；精确零关闭全部气溶胶。</p></div>
-        <div class="control"><label for="rh">相对湿度 <output id="rh-value" for="rh">50%</output></label><input id="rh" type="range" min="50" max="99" step="1" value="50"></div>
-        <div class="control display-control"><label for="ev">显示曝光 <output id="ev-value" for="ev">+8 EV</output></label><input id="ev" type="range" min="-4" max="20" step="0.1" value="8"><p>只改变显示，不改变光谱和照度。</p></div>
-        <button id="reset" type="button">恢复默认</button>
-      </fieldset>
-      <section class="navigation" aria-labelledby="nav-label">
-        <h2 id="nav-label">月心在影区的位置</h2>
-        <svg id="navigator" viewBox="-9500 -9500 19000 19000" tabindex="0" role="img" aria-label="影轴居中；虚线为本影和半影的几何边界；拖动月心标记，或方向键移动">
-          <circle class="guide penumbra" id="penumbra" r="8175"/><circle class="guide umbra" id="umbra" r="4600"/>
-          <path class="crosshair" d="M-400 0H400M0-400V400"/>
-          <text x="-1800" y="-450">影轴</text><text id="umbra-label" x="0" y="-4900">本影</text><text id="penumbra-label" x="0" y="-8500">半影</text>
-          <circle id="moon-marker" cx="2860" cy="0" r="1737.4"/>
-          <path class="scale" d="M-8200 7800H-3200M-8200 7500V8100M-3200 7500V8100"/><text x="-8200" y="9000">5000 km</text>
-        </svg>
+
+      <div class="screen-toolbar">
+        <div class="mode-group">
+          <span id="screen-label" class="sr-only">真实月面（球面纹理）</span>
+          <div class="segmented" role="group" aria-label="月面显示模式">
+            <button id="mode-lunar" type="button" class="seg-btn active" aria-pressed="true">真实月面（球面纹理）</button>
+            <button id="mode-neutral" type="button" class="seg-btn" aria-pressed="false">均匀中性屏（纯光照场）</button>
+          </div>
+        </div>
+        <div class="screen-caption">
+          <span id="position">月心距影轴 2860 km</span>
+          <span id="brightness-badge" class="badge"></span>
+        </div>
+      </div>
+
+      <p class="hint">拖动月盘或右侧地影图移动月心；聚焦后可用方向键（Shift 加速）。满月时由于月壤强后向散射（Lommel–Seeliger 特性），几乎没有普通漫反射球体的明显边缘变暗。</p>
+
+      <section class="diagnostics" aria-labelledby="diag-title">
+        <div class="diag-head">
+          <h2 id="diag-title">光是怎么变成这个颜色的</h2>
+          <p id="live-summary" class="live-summary">加载中…</p>
+        </div>
+        <div class="charts-grid">
+          <figure class="chart-card">
+            <figcaption>月心透射光谱（380–780 nm）</figcaption>
+            <canvas id="spectrum-canvas" class="chart-canvas" aria-label="月心可见光透射光谱曲线与臭氧吸收带"></canvas>
+          </figure>
+          <figure class="chart-card">
+            <figcaption>地影径向剖面与当前月盘位置</figcaption>
+            <canvas id="profile-canvas" class="chart-canvas" aria-label="地影径向亮度剖面、实景色带与月盘覆盖范围"></canvas>
+          </figure>
+        </div>
       </section>
+
+      <details class="readout">
+        <summary>查看原始 SI 光谱数据表（81 个波长通道）</summary>
+        <p id="photometry"></p>
+        <div class="table-scroll">
+          <table>
+            <caption>SI 光谱，不受画面曝光影响</caption>
+            <thead>
+              <tr>
+                <th scope="col">波长 / nm</th>
+                <th scope="col">E / W m⁻² nm⁻¹</th>
+                <th scope="col">E / F</th>
+              </tr>
+            </thead>
+            <tbody id="spectra"></tbody>
+          </table>
+        </div>
+      </details>
+    </section>
+
+    <aside aria-label="地影位置与大气参数">
+      <section class="navigation card" aria-labelledby="nav-label">
+        <div class="nav-header">
+          <h2 id="nav-label">月心在地球影子里的位置</h2>
+          <button id="play-eclipse" type="button" class="play-btn" disabled>▶ 播放月食过程</button>
+        </div>
+        <div class="navigator-stage">
+          <canvas id="shadow-canvas" width="260" height="260" aria-hidden="true"></canvas>
+          <svg id="navigator" viewBox="-9500 -9500 19000 19000" tabindex="0" role="img" aria-label="实时地影导航器；影轴居中，虚线为本影和半影几何边界；拖动月球标记或用方向键移动">
+            <circle class="guide penumbra" id="penumbra" r="8175"/>
+            <circle class="guide umbra" id="umbra" r="4600"/>
+            <path class="crosshair" d="M-420 0H420M0-420V420"/>
+            <text x="-1950" y="-500">影轴</text>
+            <text id="umbra-label" x="0" y="-4900" text-anchor="middle">本影</text>
+            <text id="penumbra-label" x="0" y="-8500" text-anchor="middle">半影</text>
+            <circle id="moon-marker" cx="2860" cy="0" r="1737.4"/>
+            <circle id="moon-center-dot" cx="2860" cy="0" r="240"/>
+            <path class="scale" d="M-8200 7800H-3200M-8200 7500V8100M-3200 7500V8100"/>
+            <text x="-8200" y="9050">5000 km</text>
+          </svg>
+        </div>
+        <p class="nav-note">实时映射当前曝光下的地球本影（铜红）与臭氧绿松石带；拖动白圈可自由探索。</p>
+      </section>
+
+      <fieldset id="controls" class="card" disabled>
+        <legend>调节大气与曝光</legend>
+        <div class="control control-first">
+          <label for="preset">大气气溶胶模式</label>
+          <select id="preset"><option value="opac">OPAC 双层文献先验</option></select>
+          <p id="identity" class="identity"></p>
+        </div>
+
+        <div class="control">
+          <label for="du"><span>臭氧柱量 (DU)</span><output id="du-value" for="du">300 DU</output></label>
+          <input id="du" type="range" min="0" max="600" step="1" value="300">
+          <p>地球臭氧层厚度；主要吸收 500–700 nm 黄橙光，塑造本影边缘的绿松石带。</p>
+        </div>
+
+        <div class="control">
+          <label for="aod"><span>对流层气溶胶 (AOD₅₅₀)</span><output id="aod-value" for="aod">0.013</output></label>
+          <input id="aod" type="range" min="0" max="200" step="1" value="13">
+          <p>悬浮尘埃与雾霾参考厚度（50% 湿度基准）；拉到 0 关闭全部气溶胶。</p>
+        </div>
+
+        <div class="control">
+          <label for="rh"><span>空气相对湿度</span><output id="rh-value" for="rh">50%</output></label>
+          <input id="rh" type="range" min="50" max="99" step="1" value="50">
+          <p>湿度越高，气溶胶颗粒吸湿膨胀，对穿过低空的光线消光越剧烈。</p>
+        </div>
+
+        <div class="control display-control">
+          <label for="ev"><span>画面曝光 (EV)</span><output id="ev-value" for="ev">+9.5 EV</output></label>
+          <input id="ev" type="range" min="-4" max="20" step="0.1" value="9.5">
+          <p>模拟相机曝光，只调画面明暗，不改变真实物理光谱与照度。</p>
+        </div>
+
+        <div class="actions-row">
+          <button id="reset" type="button">恢复默认</button>
+        </div>
+      </fieldset>
     </aside>
   </main>
+
   <footer>
-    <h2>这是模型的可视化，不是一次月食的预测。</h2>
-    <ul><li>浏览器为解读出口之一，核心求解以仓 CI 为准。</li><li>现象呈现，非精度认证/预测。</li><li>散射入射光等现象模型本身不含。</li></ul>
-    <p>月盘是中性接收屏，不含月壤纹理或 BRDF；颜色按明视觉 CIE 1931 计算。全场共用太阳白点和曝光，高光按共同通道压缩；显示像素不是照度计。二维位置、臭氧 0–600 DU、FT 参考 AOD 0–0.2、RH 50–99% 是本站交互域，不是核心全部合法参数域。</p>
-    <p><a href="./SOURCES.md">数据来源与逐源许可状态</a> · <a href="./LICENSE.txt">代码许可</a> · <a href="./manifest.json">资产合同与输入指纹</a></p>
+    <h2>关于这个物理模拟</h2>
+    <p>本页面由真实球面大气折射与光谱传输求解器预计算驱动，展示太阳光穿过地球大气后落在月球距离上的颜色与照度规律——它是用于理解光学机理的可视化工具，并非针对某一次特定月食的天气预报。模型包含瑞利散射、臭氧 Chappuis 吸收与分层气溶胶消光，不包含多重散射光与局地云层遮挡。</p>
+    <p>月面纹理采用无色差纯反照率球面投影，保持全盘平均反照率为 1.0，所有色彩均 100% 来自地球大气滤光；切换至「均匀中性屏」可直接查看纯粹的影面光照场。颜色按明视觉 CIE 1931 与统一太阳白点计算，高光采用等比例通道压缩以保持色相。</p>
+    <p>
+      月面反照率底图源自 <a href="https://svs.gsfc.nasa.gov/4720" target="_blank" rel="noopener">NASA SVS LRO CGI Moon Kit (Public Domain)</a> ·
+      <a href="./SOURCES.md">数据来源与许可</a> ·
+      <a href="./LICENSE.txt">代码许可</a> ·
+      <a href="./manifest.json">资产清单</a>
+    </p>
     <!-- Shareable URL: preset, du, aod, rh (50..99 percent or 0.50..0.99 fraction),
          ev, x_km, y_km. Invalid entries retain defaults; jointly out-of-disk x/y
          retain the default position. Fixed presets ignore AOD/RH in the physics,

@@ -1,23 +1,62 @@
 import {checkParameters,draw,pixelMap,sample} from './kernel.js';
+import {
+  createShadowRenderer,
+  drawLunarMoon,
+  formatFullMoonRatio,
+  loadLunarSurface,
+  renderProfileChart,
+  renderSpectrumChart,
+} from './visuals.js';
 
 const $=id=>document.getElementById(id);
 const canvas=$('moon'),ctx=canvas.getContext('2d',{willReadFrequently:true});
 const worker=new Worker(new URL('./worker.js',import.meta.url),{type:'module'});
-const defaults={preset:'opac',du:300,aod:.013,rh:.5,ev:8,x_m:2860000,y_m:0};
+
+const defaults={preset:'opac',du:300,aod:.013,rh:.5,ev:9.5,x_m:2860000,y_m:0};
 const state={...defaults};
+
+const SCENE_PRESETS=[
+  {id:'standard',label:'标准月全食（绿松石带）',preset:'opac',du:300,aod:.013,rh:.5,x_m:2860000,y_m:0,ev:9.5},
+  {id:'no-ozone',label:'关掉臭氧（绿松石带消失）',preset:'opac',du:0,aod:.013,rh:.5,x_m:2860000,y_m:0,ev:8.1},
+  {id:'blood-center',label:'食甚血月（本影中心）',preset:'opac',du:300,aod:.013,rh:.5,x_m:0,y_m:0,ev:11.5},
+  {id:'volcanic',label:'高霾 / 火山灰暗月食',preset:'opac',du:300,aod:.08,rh:.8,x_m:1800000,y_m:0,ev:11.0},
+  {id:'molecular',label:'纯分子大气',preset:'none',du:300,aod:.013,rh:.5,x_m:2860000,y_m:0,ev:9.5},
+  {id:'june2011',label:'2011年6月实测拟合',preset:'calibrated:june2011',du:300,aod:.013,rh:.5,x_m:2860000,y_m:0,ev:10.5},
+];
+
 let fromWonderloom=false,urlSyncEnabled=false,urlTimer;
 let manifest,common,field,map,mapDirty=false,active=null,pending=null,sequence=0,latest=0,fatal=false;
+let surfaceMode='lunar';
+let lunarSurface=null;
+let renderShadow=null;
+let animFrame=null,animLastTs=0;
+
 let readyResolve,readyReject;
 const ready=new Promise((resolve,reject)=>{readyResolve=resolve;readyReject=reject;});
 // Initialization errors are displayed, not silently replaced with stale data.
 ready.catch(()=>{});
 const timing=[];
 
+// Load NASA LRO orthographic albedo map asynchronously; gracefully fall back to neutral screen if unavailable.
+const lunarReady=loadLunarSurface('./moon_albedo.png',560)
+  .then(surface=>{
+    lunarSurface=surface;
+    if(field&&surfaceMode==='lunar')paint();
+    return surface;
+  })
+  .catch(()=>{
+    lunarSurface=null;
+    if(surfaceMode==='lunar')setSurfaceMode('neutral',false);
+  });
+
 function fail(message) {
+  stopAnimation();
   fatal=true;
   $('status').textContent=`无法计算：${message}。请重新加载；若问题持续，请核对资产与浏览器支持。`;
   $('status').classList.add('error');
   $('controls').disabled=true;
+  $('play-eclipse').disabled=true;
+  for(const btn of document.querySelectorAll('.chip'))btn.disabled=true;
   for(const item of [active,pending])item?.reject(new Error(message));
   active=pending=null;readyReject(new Error(message));worker.terminate();
 }
@@ -37,10 +76,7 @@ function readUrl() {
   };
   for(const key of ['preset','du','aod','rh']) {
     if(!params.has(key))continue;
-    // Retain inactive AOD/RH for a later OPAC switch. The kernel's fixed presets
-    // ignore them, exactly as for demo.update; they never scale a calibrated event.
     let value=key==='preset'?params.get(key):number(key);
-    // RH accepts either 50..99 percent or .50...99 fraction; URLs emit percent.
     if(key==='rh'&&value>=50&&value<=99)value/=100;
     const candidate={...state,[key]:value};
     try {checkParameters(manifest,candidate);state[key]=value;} catch {/* Ignore invalid URL input. */}
@@ -52,7 +88,6 @@ function readUrl() {
     const value=number(param)*1000;
     if(Number.isFinite(value)&&Math.abs(value)<=limit)position[key]=value;
   }
-  // A jointly out-of-disk pair falls back together; never clamp a shared experiment.
   try {checkDisplay({...state,...position});Object.assign(state,position);} catch {/* Keep default position. */}
 }
 
@@ -73,11 +108,59 @@ function syncUrl() {
   },250);
 }
 
+function setSurfaceMode(mode,repaint=true) {
+  if(mode!=='lunar'&&mode!=='neutral')return;
+  surfaceMode=mode;
+  const isLunar=mode==='lunar';
+  $('mode-lunar').classList.toggle('active',isLunar);
+  $('mode-lunar').setAttribute('aria-pressed',String(isLunar));
+  $('mode-neutral').classList.toggle('active',!isLunar);
+  $('mode-neutral').setAttribute('aria-pressed',String(!isLunar));
+  $('screen-label').textContent=isLunar?'真实月面（球面纹理）':'均匀中性屏（纯光照场）';
+  if(repaint&&field)paint();
+}
+
+function updateActiveChip() {
+  const near=(a,b,eps=1e-4)=>Math.abs(a-b)<=eps;
+  for(const btn of document.querySelectorAll('#scene-chips .chip')) {
+    const s=SCENE_PRESETS.find(item=>item.id===btn.dataset.scene);
+    if(!s)continue;
+    const scalable=s.preset==='opac'||s.preset==='opac-ft';
+    const match=state.preset===s.preset
+      && near(state.du,s.du,0.5)
+      && (!scalable||(near(state.aod,s.aod,5e-4)&&near(state.rh,s.rh,5e-3)))
+      && near(state.x_m,s.x_m,20000)
+      && near(state.y_m,s.y_m,20000)
+      && near(state.ev,s.ev,0.15);
+    btn.classList.toggle('active',match);
+  }
+}
+
+function buildSceneChips() {
+  const container=$('scene-chips');
+  const buttons=[];
+  for(const scene of SCENE_PRESETS) {
+    if(manifest&&!Object.hasOwn(manifest.presets,scene.preset))continue;
+    const btn=document.createElement('button');
+    btn.type='button';
+    btn.className='chip';
+    btn.dataset.scene=scene.id;
+    btn.textContent=scene.label;
+    btn.addEventListener('click',()=>{
+      stopAnimation();
+      const {preset,du,aod,rh,x_m,y_m,ev}=scene;
+      display({x_m,y_m,ev});
+      update({preset,du,aod,rh}).catch(error=>fail(error.message));
+    });
+    buttons.push(btn);
+  }
+  container.replaceChildren(...buttons);
+  updateActiveChip();
+}
+
 function labels() {
   for(const key of ['du','aod','rh','ev']) {
     const value=state[key],sliderValue=key==='aod'?Number((value*1000).toPrecision(15)):key==='rh'?Number((value*100).toPrecision(15)):value;
-    // URL/API precision is not restricted to slider steps. Show it faithfully;
-    // a subsequent slider gesture returns to that control's normal UI step.
     $(key).step=Number(sliderValue.toFixed(key==='ev'?1:0))===sliderValue?(key==='ev'?'.1':'1'):'any';
     $(key).value=sliderValue;
     $(`${key}-value`).textContent=key==='du'?`${value} DU`:key==='aod'?(Number(value.toFixed(3))===value?value.toFixed(3):String(value)):key==='rh'?`${sliderValue}%`:`${value>=0?'+':''}${value} EV`;
@@ -87,20 +170,33 @@ function labels() {
   $('aod').disabled=!scalable;
   $('rh').disabled=!scalable||state.aod===0;
   $('identity').classList.toggle('fitted',preset?.kind==='calibrated');
-  $('identity').textContent=preset?.kind==='calibrated'?'已拟合，非物理先验。固定事件校准态，不接受 AOD / RH 覆盖。':
-    state.preset==='none'?'分子大气反事实，无气溶胶。臭氧仍独立可调。':
-    state.aod===0?'精确零态：FT 与平流层气溶胶均关闭。':
-    state.preset==='opac-ft'?'固定文献先验；湿度只缩放 FT 幅度。此反事实不含平流层气溶胶。':
-    '固定文献先验；湿度只缩放 FT 幅度。平流层背景独立保持 0.005。';
-  $('position').textContent=`月心距影轴 ${(Math.hypot(state.x_m,state.y_m)/1000).toFixed(0)} km`;
+  $('identity').textContent=preset?.kind==='calibrated'?'已拟合实测事件（非物理先验），不接受 AOD / RH 覆盖。':
+    state.preset==='none'?'纯分子大气（无气溶胶），臭氧仍独立可调。':
+    state.aod===0?'气溶胶精确归零：对流层与平流层气溶胶均关闭。':
+    state.preset==='opac-ft'?'OPAC 文献先验（仅自由对流层，不含平流层背景气溶胶）。':
+    'OPAC 双层文献先验：自由对流层可调，平流层背景保持 0.005。';
+  const distKm=Math.hypot(state.x_m,state.y_m)/1000;
+  $('position').textContent=`月心距影轴 ${distKm.toFixed(0)} km`;
   $('moon-marker').setAttribute('cx',state.x_m/1000);
   $('moon-marker').setAttribute('cy',state.y_m/1000);
+  $('moon-center-dot').setAttribute('cx',state.x_m/1000);
+  $('moon-center-dot').setAttribute('cy',state.y_m/1000);
+  updateActiveChip();
+}
+
+function updateLiveReadouts() {
+  if(!field||!common||!manifest)return;
+  const r=Math.hypot(state.x_m,state.y_m);
+  const y=sample(field.relativeY,common.radius,r,1)[0];
+  const ratioText=formatFullMoonRatio(y);
+  $('brightness-badge').textContent=`月心亮度${ratioText}`;
+  $('live-summary').textContent=`月心亮度${ratioText}（Eᵥ/Fᵥ = ${y.toExponential(2)}）`;
 }
 
 function readout() {
   if(!field||!document.querySelector('.readout').open)return;
   const r=Math.hypot(state.x_m,state.y_m),t=sample(field.transmission,common.radius,r,81),y=sample(field.relativeY,common.radius,r,1)[0];
-  $('photometry').textContent=`月心相对明视觉照度 Eᵥ / Fᵥ = ${y.toExponential(5)}；数值是径向场的线性插值，不含显示曝光。`;
+  $('photometry').textContent=`月心相对明视觉照度 Eᵥ / Fᵥ = ${y.toExponential(5)}（${formatFullMoonRatio(y)}）；数值是径向场的线性插值，不受显示曝光影响。`;
   $('spectra').replaceChildren(...Array.from(common.wave,(wave,i)=>{
     const tr=document.createElement('tr');
     for(const text of [wave.toFixed(0),(t[i]*common.reference[i]).toExponential(6),t[i].toExponential(6)]) {
@@ -114,7 +210,15 @@ function paint() {
   if(!field)return;
   const start=performance.now();
   if(!map||mapDirty){map=pixelMap(common.radius,manifest.moon_radius_m,state.x_m,state.y_m,560,map);mapDirty=false;}
-  draw(ctx,field.rgb,map,state.ev);
+  if(surfaceMode==='lunar'&&lunarSurface) {
+    drawLunarMoon(ctx,field.rgb,map,state.ev,lunarSurface);
+  } else {
+    draw(ctx,field.rgb,map,state.ev);
+  }
+  if(renderShadow)renderShadow(field.rgb,state.ev);
+  updateLiveReadouts();
+  renderSpectrumChart($('spectrum-canvas'),common,field,state);
+  renderProfileChart($('profile-canvas'),common,field,manifest,state);
   readout();
   return performance.now()-start;
 }
@@ -154,6 +258,45 @@ function display(values={}) {
   labels();syncUrl();return paint();
 }
 
+// Smooth eclipse transit animation: x from +7000 km to -7000 km at y = +500 km.
+function stopAnimation() {
+  if(animFrame!==null) {
+    cancelAnimationFrame(animFrame);
+    animFrame=null;
+  }
+  const btn=$('play-eclipse');
+  if(btn) {
+    btn.classList.remove('playing');
+    btn.textContent='▶ 播放月食过程';
+  }
+}
+
+function startAnimation() {
+  if(!manifest||fatal)return;
+  const btn=$('play-eclipse');
+  btn.classList.add('playing');
+  btn.textContent='⏸ 暂停';
+  const yTrack=500_000;
+  // Start at +7000 km if currently near the end or far off the track; otherwise continue smoothly.
+  if(state.x_m<=-6_800_000||Math.abs(state.y_m-yTrack)>1_200_000) {
+    display({x_m:7_000_000,y_m:yTrack});
+  } else {
+    display({y_m:yTrack});
+  }
+  animLastTs=performance.now();
+  const speedMps=920_000; // ~15s full transit across 14,000 km
+  const step=ts=>{
+    if(animFrame===null||fatal)return;
+    const dt=Math.min(0.1,(ts-animLastTs)/1000);
+    animLastTs=ts;
+    let nextX=state.x_m-speedMps*dt;
+    if(nextX<-7_000_000)nextX=7_000_000;
+    display({x_m:nextX,y_m:yTrack});
+    animFrame=requestAnimationFrame(step);
+  };
+  animFrame=requestAnimationFrame(step);
+}
+
 worker.onerror=event=>fail(event.message);
 worker.onmessage=({data:message})=>{
   if(message.type==='error'){
@@ -171,15 +314,23 @@ worker.onmessage=({data:message})=>{
     readUrl();
     $('preset').replaceChildren(...Object.entries(manifest.presets).map(([key,preset])=>{
       const option=document.createElement('option');option.value=key;
-      option.textContent=key==='opac'?'OPAC 双层文献先验':key==='opac-ft'?'OPAC 仅自由对流层':key==='none'?'分子大气（无气溶胶）':`${preset.provenance.event}（已拟合）`;
+      option.textContent=key==='opac'?'OPAC 双层文献先验':key==='opac-ft'?'OPAC 仅自由对流层':key==='none'?'纯分子大气（无气溶胶）':`${preset.provenance.event}（已拟合）`;
       return option;
     }));
     const [umbra,penumbra]=manifest.boundaries_m.map(x=>x/1000);
     $('umbra').setAttribute('r',umbra);$('penumbra').setAttribute('r',penumbra);
     $('umbra-label').setAttribute('y',-umbra-350);$('penumbra-label').setAttribute('y',-penumbra-350);
-    $('version').textContent=`模型 v${manifest.software_version}；资产 schema ${manifest.schema_version}；${(manifest.data_bytes/2**20).toFixed(2)} MiB。共享数据与当前预设加载后开放交互，其他预设按需校验并缓存。`;
+    $('version').textContent=`模型 v${manifest.software_version} · 资产 schema ${manifest.schema_version} · 共 ${(manifest.data_bytes/2**20).toFixed(2)} MiB（共享数据与当前预设加载后开放交互，其他预设按需校验并缓存）。`;
+    renderShadow=createShadowRenderer($('shadow-canvas'),common.radius);
+    buildSceneChips();
     map=pixelMap(common.radius,manifest.moon_radius_m,state.x_m,state.y_m);
-    update().then(()=>{urlSyncEnabled=true;$('controls').disabled=false;labels();readyResolve();}).catch(error=>fail(error.message));
+    update().then(()=>{
+      urlSyncEnabled=true;
+      $('controls').disabled=false;
+      $('play-eclipse').disabled=false;
+      labels();
+      readyResolve();
+    }).catch(error=>fail(error.message));
     return;
   }
   if(message.type!=='field'||!active||message.id!==active.id)return;
@@ -195,6 +346,13 @@ worker.onmessage=({data:message})=>{
   dispatch();
 };
 
+$('mode-lunar').addEventListener('click',()=>setSurfaceMode('lunar'));
+$('mode-neutral').addEventListener('click',()=>setSurfaceMode('neutral'));
+$('play-eclipse').addEventListener('click',()=>{
+  if(animFrame!==null)stopAnimation();
+  else startAnimation();
+});
+
 for(const key of ['preset','du','aod','rh'])$(key).addEventListener('input',()=>{
   if(key!=='preset')$(key).step='1';
   const value=key==='preset'?$(key).value:Number($(key).value)/(key==='aod'?1000:key==='rh'?100:1);
@@ -202,21 +360,31 @@ for(const key of ['preset','du','aod','rh'])$(key).addEventListener('input',()=>
 });
 $('ev').addEventListener('input',()=>{$('ev').step='.1';display({ev:Number($('ev').value)});});
 $('reset').addEventListener('click',()=>{
+  stopAnimation();
   const {preset,du,aod,rh,ev,x_m,y_m}=defaults;
   display({ev,x_m,y_m});
   update({preset,du,aod,rh}).catch(error=>fail(error.message));
 });
 document.querySelector('.readout').addEventListener('toggle',readout);
 
+window.addEventListener('resize',()=>{
+  if(field&&common&&manifest) {
+    renderSpectrumChart($('spectrum-canvas'),common,field,state);
+    renderProfileChart($('profile-canvas'),common,field,manifest,state);
+  }
+});
+
 function move(x,y) {
   if(!manifest||fatal)return;
   const limit=9000000-manifest.moon_radius_m,length=Math.hypot(x,y),scale=length>limit?limit/length:1;
   display({x_m:x*scale,y_m:y*scale});
 }
+
 for(const element of [canvas,$('navigator')]) {
   let drag;
   element.addEventListener('pointerdown',event=>{
     if(!manifest||fatal)return;
+    stopAnimation();
     event.preventDefault();element.focus();element.setPointerCapture(event.pointerId);
     drag={px:event.clientX,py:event.clientY,x:state.x_m,y:state.y_m};
     if(element!==canvas) {
@@ -234,6 +402,7 @@ for(const element of [canvas,$('navigator')]) {
   element.addEventListener('keydown',event=>{
     const direction={ArrowLeft:[-1,0],ArrowRight:[1,0],ArrowUp:[0,-1],ArrowDown:[0,1]}[event.key];
     if(!direction||!manifest)return;
+    stopAnimation();
     event.preventDefault();const step=event.shiftKey?500000:50000;
     move(state.x_m+direction[0]*step,state.y_m+direction[1]*step);
   });
@@ -241,7 +410,14 @@ for(const element of [canvas,$('navigator')]) {
 
 // The validation harness exercises this same application/worker/canvas path;
 // these are inspectable results, not an alternative test-only implementation.
-window.demo={ready,update,display,get state(){return {...state};},get field(){return field;},
-  get manifest(){return manifest;},get common(){return common;},get timing(){return timing.slice();},
-  get queue(){return {active:active?.id??null,pending:pending?.id??null,latest};}};
+window.demo={
+  ready,lunarReady,update,display,setSurfaceMode,
+  get surfaceMode(){return surfaceMode;},
+  get state(){return {...state};},
+  get field(){return field;},
+  get manifest(){return manifest;},
+  get common(){return common;},
+  get timing(){return timing.slice();},
+  get queue(){return {active:active?.id??null,pending:pending?.id??null,latest};},
+};
 worker.postMessage({type:'initialize'});
