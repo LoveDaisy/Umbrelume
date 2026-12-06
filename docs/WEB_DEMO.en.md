@@ -37,16 +37,29 @@ radius from the shadow axis.
 ## Data and implementation boundary
 
 The [exporter](../tools/export_web_demo.py) calls production `build_ray_table`,
-`receiver_quadrature`, spectral/color APIs, and the calibrated loader. Each grid
-family contains:
+`receiver_quadrature`, spectral/color APIs, and the calibrated loader. Schema 2
+splits the assets into:
 
-1. Exactly deduplicated quadrature `b` nodes, CSR radial indices, and conserved
-   nonnegative annular weights, retaining every landing branch.
-2. Molecular columns interpolated in `b`, ozone columns per DU, and per-layer tau
-   per vertical AOD, each paired with its own spectral factor. The analytic
-   vacuum/direct term prevents the uneclipsed disk from incorrectly going dark.
-3. The uneclipsed SI solar spectrum, CIE integration weights, and linear color
-   matrix with one shared solar white.
+1. `common` stores each grid's quadrature `b` nodes, CSR offsets/node indices,
+   refraction geometry, and air columns and ozone columns per DU interpolated on
+   that grid's own `b` nodes. It also stores shared molecular spectral factors,
+   the analytic vacuum/direct term, the uneclipsed SI solar spectrum, CIE
+   integration weights, and the linear color matrix with one shared solar white.
+2. Exactly equal original nonnegative annular weights across grids are first
+   deduplicated into a single first-occurrence-ordered dictionary in `common`,
+   then stored as float32 (`<f4`). Each grid's int32 (`<i4`) `weightDelta` values
+   reconstruct dictionary references by cumulative summation. Node indices use
+   uint16 (`<u2`) when there are fewer than 65536 nodes, otherwise uint32 (`<u4`).
+   Every landing branch, annulus, and summation order is retained.
+3. Each family file stores only per-layer tau per vertical AOD and its own
+   spectral factors, referencing the corresponding grid in `common`. The `b`
+   nodes, molecular columns, aerosol columns, and spectral factors remain
+   float64 (`<f8`).
+
+Only annular weights accept float32 quantization. Its error is independently
+checked against the production Python solver using the existing pointwise
+numerical tolerances below, without relaxing them for compression. Dictionary
+deduplication itself never approximately merges weights.
 
 The browser performs **sum tau → exp → area contraction → SI spectra/CIE → shared
 display**. It interpolates production-exported RH growth knots rather than
@@ -64,12 +77,21 @@ depend on server compression settings. Missing assets, unknown schemas, bad
 hashes, and malformed shapes produce visible errors and stop computation; there
 is no stale-field fallback.
 
-The loading state remains visible until every preset is preloaded, decoded, and
-validated. The measured size allows all exactly shared families to be decoded
-once, then compressed copies released, avoiding repeated decompression on
-preset changes. The Worker queue holds at most one executing request and one
-latest pending request; old results cannot overwrite new parameters. Canvas
-backing size stays 560×560 instead of growing without bound with mobile DPR.
+Startup fetches and decodes only `common` and the active initial preset's family
+(default `opac`), unlocking interaction after verification and the first
+computation. Deep links selecting another preset or exact zero load only the
+family actually needed. Other families are fetched on first use. Every binary
+file's byte length and SHA-256 are checked; only successfully decoded and
+structurally validated families enter the Worker cache. Concurrent requests
+share one load, and subsequent switches do not repeat downloads/decompression.
+Cold loads show status feedback without blocking a return to a cached preset.
+Obsolete successful loads may populate the cache, but their results or errors
+cannot overwrite or disable the latest state. Asset errors for the active
+request still stop computation visibly; an old field never stands in for success.
+The application's computation queue holds at most one active and one latest
+pending request; a waiting download can be superseded so that it does not block
+new computation. Canvas backing size stays 560×560 instead of growing without
+bound with mobile DPR.
 
 ## Local reproduction and mechanical gate
 
@@ -117,10 +139,12 @@ Deliberately changing W, aerosol spectral factors, or the color matrix must fail
 the numerical gate even after updating asset hashes. Missing browsers/assets or
 zero samples cause nonzero exit, never a skipped green result.
 
-After preloading, 30 warm-up and 200 prescribed parameter/preset changes are
-measured from application input to complete field/CIE/560×560 drawing. Both p95
-and every sample must be ≤100 ms; drag/exposure p95 must be ≤33 ms. Published data
-for every supported preset must total ≤32 MiB. The conservative peak inventory
+After numerical/interaction checks have exercised all families, the independent
+gate measures 30 warm-up and 200 prescribed parameter/preset changes from
+application input to complete field/CIE/560×560 drawing. Both p95 and every sample
+must be ≤100 ms; drag/exposure p95 must be ≤33 ms. Published data for every
+supported preset must total ≤8 MiB, enforced by both the exporter and browser
+validator. The conservative peak inventory
 of explicit numerical/image/transfer buffers must be ≤192 MiB, not confused with
 whole-browser RSS. A mobile-width screenshot proves layout, not real-device
 performance. These are reproduction/responsiveness gates, not physical accuracy

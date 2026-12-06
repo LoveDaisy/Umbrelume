@@ -375,7 +375,7 @@ def test_url_return_link_allowlist_and_sync(web_page, source):
 def test_url_debounced_sync_roundtrip_and_reset(web_page, source):
     from urllib.parse import parse_qs, urlsplit
     page = open_experiment(web_page, source+'#experiment')
-    page.evaluate('''()=>{
+    immediate_replacements = page.evaluate('''()=>{
         history.replaceState({marker:42},'',location.href);
         urlReplacements.length=0;
         for(let du=100;du<=120;du++) {
@@ -387,8 +387,11 @@ def test_url_debounced_sync_roundtrip_and_reset(web_page, source):
             control.dispatchEvent(new Event('input'));
         }
         document.querySelector('#moon').dispatchEvent(new KeyboardEvent('keydown',{key:'ArrowRight'}));
+        return urlReplacements.length;
     }''')
-    assert page.evaluate('urlReplacements.length') == 0  # Not one call per input event.
+    # Inspect in the same JS task: a second browser round-trip could exceed the
+    # 250 ms debounce on a loaded host even when the implementation is correct.
+    assert immediate_replacements == 0  # Not one call per input event.
     page.wait_for_function('urlReplacements.length===1')
     expected = {**WEB_DEFAULTS, 'preset': 'opac-ft', 'du': 120, 'aod': .03, 'rh': .85, 'ev': 12, 'x_m': 2910000}
     assert page.evaluate('demo.state') == expected
