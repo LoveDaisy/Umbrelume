@@ -212,7 +212,7 @@ def export_site(out: Path) -> dict:
             'domain': {'radius_m': [0, 9_000_000], 'du': [0, 600], 'aod': [0, .2],
                        'positive_aod_min': .001, 'rh': [.5, .99], 'ev': [-4, 20]},
             'defaults': {'preset': 'opac', 'du': 300, 'aod': .013, 'rh': .5,
-                         'ev': 8, 'x_m': 2_860_000, 'y_m': 0},
+                         'ev': 9.5, 'x_m': 2_860_000, 'y_m': 0},
             'rh_knots': [[r, ft_growth_factor(r)] for r in (.5, .7, .99)],
             'presets': {}, 'families': {},
             'source_notice': 'Source-code MIT license does not license all source data. '

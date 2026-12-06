@@ -205,6 +205,7 @@ def pixel_checks(page, radius):
     parameters = dict(preset='opac', du=300, aod=.013, rh=.5)
     reference = production(parameters, radius)
     browser_field(page, parameters)
+    page.evaluate("typeof demo.setSurfaceMode==='function'&&demo.setSurfaceMode('neutral')")
     g, size = Geometry(), 560
     positions = [0., 2_860_000., g.magnification*EARTH_RADIUS_M-g.solar_blur_m,
                  g.magnification*EARTH_RADIUS_M+g.solar_blur_m,
@@ -232,7 +233,7 @@ def pixel_checks(page, radius):
             rows.append({'center_m': float(center), 'ev': ev, 'max_code_error': int(error.max()),
                          'mask_equal': bool(mask_ok), 'samples': int(mask.sum()*3),
                          'pass': bool(mask_ok and error.max() <= 1)})
-    page.evaluate('demo.display({x_m:2860000,y_m:0,ev:8})')
+    page.evaluate("typeof demo.setSurfaceMode==='function'&&demo.setSurfaceMode('lunar');demo.display({x_m:2860000,y_m:0,ev:9.5})")
     # Explicit zero and vacuum/empty-support display samples.
     synthetic = page.evaluate('''async()=>{const {finish}=await import('./kernel.js');return [finish([0,0,0],8),finish([1,1,1],20)];}''')
     np.testing.assert_allclose(synthetic, [[0, 0, 0], [1, 1, 1]], atol=1/255, rtol=0)

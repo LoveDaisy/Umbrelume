@@ -283,7 +283,7 @@ def web_page(web_browser):
         page.context.close()
 
 
-WEB_DEFAULTS = dict(preset='opac', du=300, aod=.013, rh=.5, ev=8, x_m=2860000, y_m=0)
+WEB_DEFAULTS = dict(preset='opac', du=300, aod=.013, rh=.5, ev=9.5, x_m=2860000, y_m=0)
 
 
 def open_experiment(web_page, query):
