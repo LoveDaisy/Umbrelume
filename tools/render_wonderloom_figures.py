@@ -409,7 +409,7 @@ def save_ozone_compare(res_opac, rgb_on, rgb_off, out_path: Path, cache: dict) -
     wl = res_opac.wavelength_nm
 
     moon_off = render_spherical_moon(
-        radius, rgb_off, moon_offset_m=2_860_000.0, exposure_stops=9.5,
+        radius, rgb_off, moon_offset_m=2_860_000.0, exposure_stops=8.1,
         size=480, padding=1.14, bg_rgb=SPACE_RGB, albedo_cache=cache,
     )
     moon_on = render_spherical_moon(
@@ -437,7 +437,7 @@ def save_ozone_compare(res_opac, rgb_on, rgb_off, out_path: Path, cache: dict) -
         )
         fig.text(
             0.08, 0.910,
-            "相同大气密度、折射与气溶胶（OPAC 先验），锁定同一曝光（+9.5 EV），仅开关臭氧柱量（0 DU vs 300 DU）",
+            "相同大气密度、折射与气溶胶（OPAC 先验）；移除臭氧后通光量增大约 2.7 倍，左图相应降曝 1.4 EV 以在相近亮度下纯粹对比色相",
             fontsize=10.0, color=MUTED,
         )
 
@@ -445,8 +445,8 @@ def save_ozone_compare(res_opac, rgb_on, rgb_off, out_path: Path, cache: dict) -
         ax_l = fig.add_subplot(gs[0, 0])
         ax_r = fig.add_subplot(gs[0, 1])
         for ax, img, title, sub, title_col in [
-            (ax_l, moon_off, "关掉臭氧（0 DU）", "绿松石带消失，月面过渡为单一橙黄", AMBER),
-            (ax_r, moon_on, "典型臭氧（300 DU）", "右侧本影边缘浮现清透绿松石带", OZONE_BLUE),
+            (ax_l, moon_off, "关掉臭氧（0 DU · +8.1 EV）", "绿松石带消失，月面过渡为单一橙黄（降曝以保留月面纹理）", AMBER),
+            (ax_r, moon_on, "典型臭氧（300 DU · +9.5 EV）", "右侧本影边缘浮现清透绿松石带", OZONE_BLUE),
         ]:
             ax.imshow(img, origin="upper")
             ax.set_xticks([])
