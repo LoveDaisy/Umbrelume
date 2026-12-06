@@ -120,8 +120,15 @@ function paint() {
 }
 
 function dispatch() {
+  // A cold download must not head-of-line-block newer cached-family work.
+  // The obsolete load can finish and populate the worker cache; its id is no
+  // longer active, so neither its result nor its error can replace current UI.
+  if(active?.loading&&pending) {
+    active.resolve({superseded:true,id:active.id});active=null;
+  }
   if(active||!pending||fatal)return;
   active=pending;pending=null;
+  $('status').textContent='';
   worker.postMessage({type:'compute',id:active.id,parameters:active.parameters});
 }
 
@@ -149,7 +156,16 @@ function display(values={}) {
 
 worker.onerror=event=>fail(event.message);
 worker.onmessage=({data:message})=>{
-  if(message.type==='error'){fail(message.error);return;}
+  if(message.type==='error'){
+    if(message.id===undefined||message.id===active?.id)fail(message.error);
+    return;
+  }
+  if(message.type==='loading'){
+    if(message.id===active?.id) {
+      active.loading=true;$('status').textContent='正在加载并校验所需预设数据…';dispatch();
+    }
+    return;
+  }
   if(message.type==='ready') {
     manifest=message.manifest;common=message.common;
     readUrl();
@@ -161,7 +177,7 @@ worker.onmessage=({data:message})=>{
     const [umbra,penumbra]=manifest.boundaries_m.map(x=>x/1000);
     $('umbra').setAttribute('r',umbra);$('penumbra').setAttribute('r',penumbra);
     $('umbra-label').setAttribute('y',-umbra-350);$('penumbra-label').setAttribute('y',-penumbra-350);
-    $('version').textContent=`模型 v${manifest.software_version}；资产 schema ${manifest.schema_version}；${(manifest.data_bytes/2**20).toFixed(2)} MiB。首次完整预载后才开放状态切换。`;
+    $('version').textContent=`模型 v${manifest.software_version}；资产 schema ${manifest.schema_version}；${(manifest.data_bytes/2**20).toFixed(2)} MiB。共享数据与当前预设加载后开放交互，其他预设按需校验并缓存。`;
     map=pixelMap(common.radius,manifest.moon_radius_m,state.x_m,state.y_m);
     update().then(()=>{urlSyncEnabled=true;$('controls').disabled=false;labels();readyResolve();}).catch(error=>fail(error.message));
     return;

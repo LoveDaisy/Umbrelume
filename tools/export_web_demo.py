@@ -33,8 +33,8 @@ from eclipse.transport import (
     circle_overlap, receiver_quadrature,
 )
 
-SCHEMA_VERSION = 1
-MAX_DATA_BYTES = 32 * 2**20
+SCHEMA_VERSION = 2
+MAX_DATA_BYTES = 8 * 2**20
 
 
 def sha256(data: bytes) -> str:
@@ -81,7 +81,10 @@ def input_fingerprints() -> dict:
 def pack_arrays(arrays: dict) -> tuple[bytes, dict]:
     parts, fields, offset = [], {}, 0
     for name, values in arrays.items():
-        dtype = '<u4' if np.asarray(values).dtype.kind in 'iu' else '<f8'
+        source = np.asarray(values)
+        dtype = {np.dtype('uint16'): '<u2', np.dtype('int32'): '<i4',
+                 np.dtype('float32'): '<f4'}.get(source.dtype)
+        dtype = dtype or ('<u4' if source.dtype.kind in 'iu' else '<f8')
         a = np.ascontiguousarray(values, dtype=dtype)
         padding = (-offset) % 8
         parts.append(b'\0' * padding)
@@ -138,6 +141,46 @@ def family_arrays(column, radius: np.ndarray, wave: np.ndarray, geometry: Geomet
     }
 
 
+def share_geometry(families: dict) -> tuple[dict, dict, dict]:
+    """Losslessly share grids, with float32 storage only for annular weights.
+
+    Aerosol cutoffs refine the production tangent grid, so the receiver grids
+    cannot be substituted for one another. Most annular weights are nevertheless
+    exactly identical. A first-occurrence-ordered dictionary and delta-coded
+    references share them without changing nodes, annuli or summation order.
+    Molecular columns stay float64: only the integrated weight quantization has
+    been accepted against the independent production solver accuracy gates.
+    """
+    weights = np.concatenate([a['weight'] for a in families.values()])
+    unique, first, inverse = np.unique(weights, return_index=True, return_inverse=True)
+    order = np.argsort(first)
+    rank = np.empty_like(order)
+    rank[order] = np.arange(len(order))
+    references = rank[inverse]
+    shared = {'weight': unique[order].astype('<f4')}
+    geometries, compact, cursor = {}, {}, 0
+    for key, a in families.items():
+        geometry = f'geometry-{len(geometries)}'
+        fields = {name: a[name] for name in
+                  ('offsets', 'index', 'b', 'altitude', 'impact', 'bending')}
+        if len(a['b']) < 65536:
+            fields['index'] = a['index'].astype('<u2')
+        end = cursor + len(a['weight'])
+        fields['weightDelta'] = np.diff(references[cursor:end], prepend=0).astype('<i4')
+        cursor = end
+        fields['components'] = a['components'][:, :2]
+        # These are globally identical, independently of the cutoff-refined grid.
+        for name, value in (('outer', a['outer']), ('factors', a['factors'][:2])):
+            if name in shared and not np.array_equal(shared[name], value):
+                raise ValueError(f'Non-shared molecular geometry: {name}')
+            shared[name] = value
+        geometries[geometry] = {name: f'{geometry}-{name}' for name in fields}
+        shared.update({geometries[geometry][name]: value for name, value in fields.items()})
+        compact[key] = (geometry, {'components': a['components'][:, 2:],
+                                   'factors': a['factors'][2:]})
+    return shared, geometries, compact
+
+
 def export_site(out: Path) -> dict:
     out = out.absolute()
     if out.is_symlink() or (out.exists() and (not out.is_dir() or any(out.iterdir()))):
@@ -184,8 +227,7 @@ def export_site(out: Path) -> dict:
             return {'file': path, 'sha256': sha256(encoded), 'byteLength': len(encoded),
                     'decodedByteLength': len(raw), 'encoding': 'gzip', 'fields': fields}
 
-        manifest['common'] = save('common', common_arrays(radius, wave, geometry))
-        seen = {}
+        seen, families = {}, {}
         for name, (column, meta) in preset_columns().items():
             arrays = family_arrays(column, radius, wave, geometry)
             # Exact byte identity, not approximate height/node merging. All
@@ -195,11 +237,15 @@ def export_site(out: Path) -> dict:
             if identity not in seen:
                 family = f'family-{len(seen)}'
                 seen[identity] = family
-                manifest['families'][family] = save(family, arrays)
+                families[family] = arrays
             layers = active_aerosol_layers(column)
             manifest['presets'][name] = {**meta, 'family': seen[identity],
                                         'amplitudes': [1., 300.] + [p.aod550 for p in layers],
                                         'layers': [asdict(p) for p in layers]}
+        shared, manifest['geometries'], compact = share_geometry(families)
+        manifest['common'] = save('common', {**common_arrays(radius, wave, geometry), **shared})
+        for family, (grid, arrays) in compact.items():
+            manifest['families'][family] = {**save(family, arrays), 'geometry': grid}
         total = manifest['common']['byteLength'] + sum(
             f['byteLength'] for f in manifest['families'].values())
         if total > MAX_DATA_BYTES:

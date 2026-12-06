@@ -312,7 +312,7 @@ def fault_checks(browser, url, site, manifest):
     for fault in cases:
         m = json.loads(json.dumps(manifest))
         body = None
-        descriptor = m['common'] if fault == 'color' else m['families'][m['presets']['opac']['family']]
+        descriptor = m['common'] if fault in ('W', 'color') else m['families'][m['presets']['opac']['family']]
         if fault == 'schema':
             m['schema_version'] = -1
         elif fault == 'shape':
@@ -320,11 +320,12 @@ def fault_checks(browser, url, site, manifest):
         elif fault in ('W', 'aerosol', 'color'):
             raw = bytearray(gzip.decompress((site/descriptor['file']).read_bytes()))
             field = descriptor['fields'][{'W': 'weight', 'aerosol': 'factors', 'color': 'rgbMatrix'}[fault]]
-            values = np.frombuffer(raw, dtype=field['dtype'], offset=field['offset'], count=field['byteLength']//8)
+            values = np.frombuffer(raw, dtype=field['dtype'], offset=field['offset'],
+                                   count=field['byteLength']//np.dtype(field['dtype']).itemsize)
             if fault == 'W':
                 values[int(values.argmax())] *= 1.2
             elif fault == 'aerosol':
-                values[2*81:3*81] *= 1.2
+                values[:81] *= 1.2
             else:
                 values[0] *= 1.2
             body = gzip.compress(raw, mtime=0)
@@ -352,18 +353,124 @@ def fault_checks(browser, url, site, manifest):
     return results
 
 
+def lazy_loading_checks(browser, url, manifest):
+    """Observe actual worker requests, including cold switches and late failures."""
+    checks = {}
+    opac = manifest['families'][manifest['presets']['opac']['family']]['file']
+    ft = manifest['families'][manifest['presets']['opac-ft']['family']]['file']
+    context = browser.new_context()
+    page = context.new_page()
+    requests = []
+
+    def intercept(route):
+        requests.append('data/'+route.request.url.rsplit('/', 1)[-1])
+        route.continue_()
+
+    context.route('**/data/*.bin.gz', intercept)
+    try:
+        page.goto(url)
+        await_ready(page)
+        checks['boot_only_common_and_opac'] = sorted(requests) == sorted([manifest['common']['file'], opac])
+        page.evaluate('''()=>{
+            window.loadStatuses=[];
+            new MutationObserver(()=>loadStatuses.push({
+                text:document.querySelector('#status').textContent,
+                disabled:document.querySelector('#controls').disabled,
+            })).observe(document.querySelector('#status'),{childList:true});
+        }''')
+        evaluate_async(page, '()=>demo.update({preset:"opac-ft"})')
+        checks['cold_switch_status_and_unlocked_controls'] = page.evaluate(
+            "loadStatuses.some(s=>s.text.includes('加载')&&!s.disabled)")
+        checks['cold_switch_downloads_only_selected'] = sorted(requests) == sorted([manifest['common']['file'], opac, ft])
+        evaluate_async(page, '()=>demo.update({preset:"opac"})')
+        evaluate_async(page, '()=>demo.update({preset:"opac-ft"})')
+        checks['warm_switch_is_cached'] = requests.count(ft) == requests.count(opac) == 1
+        checks['status_cleared'] = page.locator('#status').inner_text() == ''
+        calibrated = [n for n in manifest['presets'] if n.startswith('calibrated:')]
+        for name in calibrated:
+            evaluate_async(page, '(preset)=>demo.update({preset})', name)
+        calibrated_file = manifest['families'][manifest['presets'][calibrated[0]]['family']]['file']
+        checks['calibrated_presets_share_one_fetch'] = requests.count(calibrated_file) == 1
+    finally:
+        context.close()
+
+    for fault in ('missing', 'checksum'):
+        context = browser.new_context()
+        page = context.new_page()
+        context.route('**/'+ft, lambda route, request, f=fault: route.fulfill(
+            status=404 if f == 'missing' else 200, body=b'broken lazy asset'))
+        try:
+            page.goto(url)
+            await_ready(page)
+            rejected = evaluate_async(page, '''async()=>{
+                try{await demo.update({preset:'opac-ft'});return false;}
+                catch{return true;}
+            }''')
+            status = page.locator('#status').inner_text()
+            expected = 'HTTP 404' if fault == 'missing' else 'checksum mismatch'
+            checks[f'late_{fault}_fails_closed'] = bool(rejected and page.locator('#du').is_disabled() and expected in status)
+        finally:
+            context.close()
+    # A cold response held indefinitely must not block returning to cached
+    # OPAC. Observe worker messages so a late obsolete failure is tested without
+    # relying on arbitrary sleeps or assuming a response event means UI handled it.
+    context = browser.new_context()
+    context.add_init_script('''
+        window.workerMessages=[];
+        const NativeWorker=window.Worker;
+        window.Worker=class extends NativeWorker {
+            constructor(...args) {
+                super(...args);
+                this.addEventListener('message',({data})=>workerMessages.push({type:data.type,id:data.id}));
+            }
+        };
+    ''')
+    held = []
+    context.route('**/'+ft, lambda route: held.append(route))
+    page = context.new_page()
+    try:
+        page.goto(url)
+        await_ready(page)
+        with page.expect_request('**/'+ft):
+            page.evaluate('''()=>{
+                window.obsolete=demo.update({preset:'opac-ft'});
+                window.obsoleteId=demo.queue.latest;
+            }''')
+        result = evaluate_async(page, '''async()=>{
+            const latest=await demo.update({preset:'opac',du:175});
+            const old=await window.obsolete;
+            window.cachedField=Array.from(demo.field.transmission);
+            return !latest.superseded&&old.superseded&&demo.state.preset==='opac'&&demo.state.du===175;
+        }''')
+        checks['stalled_cold_load_does_not_block_cached_update'] = bool(result and held)
+        held[0].fulfill(status=404, body=b'obsolete cold download failed')
+        page.wait_for_function("workerMessages.some(m=>m.type==='error'&&m.id===obsoleteId)")
+        checks['obsolete_failure_cannot_disable_latest_state'] = page.evaluate('''
+            !document.querySelector('#controls').disabled&&document.querySelector('#status').textContent===''&&
+            cachedField.every((v,i)=>v===demo.field.transmission[i])
+        ''')
+    finally:
+        context.close()
+    return checks
+
+
 def buffer_inventory(manifest):
     decoded = sum(x['decodedByteLength'] for x in manifest['families'].values())
-    largest = max(x['decodedByteLength'] for x in manifest['families'].values())
-    largest_packed = max(x['byteLength'] for x in manifest['families'].values())
-    nn = max(x['fields']['b']['shape'][0] for x in manifest['families'].values())
+    descriptors = [manifest['common'], *manifest['families'].values()]
+    largest = max(x['decodedByteLength'] for x in descriptors)
+    largest_packed = max(x['byteLength'] for x in descriptors)
+    fields = manifest['common']['fields']
+    nn = max(fields[g['b']]['shape'][0] for g in manifest['geometries'].values())
     nr = len(radius_grid())
     rows = {
-        'all_decoded_families': decoded, 'worker_and_main_common': 2*manifest['common']['decodedByteLength'],
+        'all_decoded_families': decoded, 'worker_common': manifest['common']['decodedByteLength'],
+        'main_colorimetry': sum(fields[k]['byteLength'] for k in
+                               ('radius', 'wave', 'reference', 'cie', 'rgbMatrix', 'referenceXYZ')),
+        'all_expanded_weights': sum(fields[g['index']]['shape'][0]*4 for g in manifest['geometries'].values()),
         'largest_exponential_workspace': nn*81*8, 'two_fields_during_transfer': 2*nr*(81+3+3+1)*8,
         'pixel_map': 560*560*12, 'three_RGBA_buffers': 3*560*560*4,
-        # Conservatively include transient Blob/Response copies during preload.
-        'preload_transient_decoded_copies': 2*largest, 'preload_transient_gzip_copies': 3*largest_packed,
+        # Conservatively include transient Blob/Response copies during any load.
+        'load_transient_decoded_copies': 2*largest, 'load_transient_gzip_copies': 3*largest_packed,
     }
     total = sum(rows.values())
     return {'buffers_bytes': rows, 'conservative_peak_bytes': total, 'limit_bytes': 192*2**20,
@@ -423,6 +530,8 @@ def check_site(site: Path, out: Path, timing_record: bool = False) -> dict:
             checkpoint('canvas pixels complete')
             report['interactions'] = interaction_checks(page, screenshot_dir)
             checkpoint('interactions complete')
+            report['lazy_loading'] = lazy_loading_checks(browser, url, manifest)
+            checkpoint('lazy loading complete')
             report['fault_injection'] = fault_checks(browser, url, site, manifest)
             checkpoint('fault injection complete')
             # This measures the real app/Worker/Canvas path, including cross-family
@@ -435,7 +544,7 @@ def check_site(site: Path, out: Path, timing_record: bool = False) -> dict:
                     if(n>=30)samples.push(result.timing);
                 }
                 return samples;
-            }''')
+            }''', timeout_ms=120_000)
             values = np.array([s['total'] for s in report['timing']])
             report['timing_summary'] = {'p95_ms': float(np.percentile(values, 95)), 'max_ms': float(values.max()),
                                         'pass': bool(values.size == 200 and values.max() <= 100), 'samples': len(values)}
@@ -459,7 +568,7 @@ def check_site(site: Path, out: Path, timing_record: bool = False) -> dict:
                 (timing_record or report['display_timing_p95_ms'] <= 33) and passed_quantities(report['checks']) and
                 passed_quantities(report['cli']) and passed_quantities(report['spatial']) and
                 all(row['pass'] for row in report['pixels']) and all(report['interactions'].values()) and
-                all(row['pass'] for row in report['fault_injection']))
+                all(report['lazy_loading'].values()) and all(row['pass'] for row in report['fault_injection']))
             browser.close()
     finally:
         server.shutdown()
