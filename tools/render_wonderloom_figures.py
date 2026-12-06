@@ -138,9 +138,15 @@ def render_spherical_moon(
         [np.interp(r_shadow, radius_m, linear_rgb[:, c]) for c in range(3)],
         axis=-1,
     )
-    # Apply physical albedo * lunar regolith limb profile BEFORE exposure & highlight compression
-    surf_linear = illum * (albedo_f * limb_f)[..., None]
-    disk_srgb = finish_display(surf_linear, exposure_stops)
+    # Apply physical albedo * lunar regolith limb profile BEFORE exposure & soft shoulder
+    surf_linear = np.maximum(0.0, illum * (albedo_f * limb_f)[..., None]) * (2.0 ** exposure_stops)
+    # Hue-preserving strictly monotonic highlight shoulder above 0.60 so lunar maria
+    # texture is never mathematically cancelled out on bright limbs (e.g. 0 DU)
+    peak = np.max(surf_linear, axis=-1, keepdims=True)
+    t = np.maximum(0.0, peak - 0.60) / 1.4
+    out_peak = np.where(peak > 0.60, 0.60 + 0.40 * t / (1.0 + t), peak)
+    scale = np.where(peak > 0.60, out_peak / np.maximum(peak, 1e-30), 1.0)
+    disk_srgb = encode_srgb(np.clip(surf_linear * scale, 0.0, 1.0))
 
     # Composite onto deep-space background with anti-aliased edge
     canvas = np.broadcast_to(bg_rgb, (size, size, 3)).copy()
@@ -340,7 +346,7 @@ def save_geometry_schematic(radius, rgb_opac, out_path: Path, cache: dict) -> No
         # Top-left box: Ozone layer
         box_kw_blue = dict(boxstyle="round,pad=0.45", facecolor="#eef5fc", edgecolor="#8eb8e0", lw=1.1)
         ax.annotate(
-            "① 高空臭氧层（20–40 km）→ 冰蓝边缘光\n"
+            "① 高空臭氧层（20–40 km）→ 绿松石带\n"
             "高空空气稀薄、折射较弱，光线掠过臭氧层时，\n"
             "500–700 nm 黄橙光被吸收，留下青蓝辉光落在本影边缘。",
             xy=(ex + 0.45, cy + 1.06), xytext=(1.95, 4.92),
@@ -366,7 +372,7 @@ def save_geometry_schematic(radius, rgb_opac, out_path: Path, cache: dict) -> No
         # Right callouts pointing to the real rendered Moon (with subtle paper pill so lines never cut text)
         pill_kw = dict(boxstyle="round,pad=0.25", facecolor=PAPER_BG, edgecolor="none", alpha=0.92)
         ax.annotate(
-            "冰蓝边缘带\n（本影边界 ≈ 4600 km）",
+            "绿松石带\n（本影边界 ≈ 4600 km）",
             xy=(mx + 0.14, moon_y + 0.62), xytext=(10.25, 5.05),
             ha="center", va="center", fontsize=9.0, fontweight="bold", color=OZONE_BLUE,
             bbox=pill_kw,
@@ -403,11 +409,11 @@ def save_ozone_compare(res_opac, rgb_on, rgb_off, out_path: Path, cache: dict) -
     wl = res_opac.wavelength_nm
 
     moon_off = render_spherical_moon(
-        radius, rgb_off, moon_offset_m=2_860_000.0, exposure_stops=9.8,
+        radius, rgb_off, moon_offset_m=2_860_000.0, exposure_stops=9.5,
         size=480, padding=1.14, bg_rgb=SPACE_RGB, albedo_cache=cache,
     )
     moon_on = render_spherical_moon(
-        radius, rgb_on, moon_offset_m=2_860_000.0, exposure_stops=9.8,
+        radius, rgb_on, moon_offset_m=2_860_000.0, exposure_stops=9.5,
         size=480, padding=1.14, bg_rgb=SPACE_RGB, albedo_cache=cache,
     )
 
@@ -426,12 +432,12 @@ def save_ozone_compare(res_opac, rgb_on, rgb_off, out_path: Path, cache: dict) -
         )
 
         fig.suptitle(
-            "为什么本影边缘有一抹冰蓝？——臭氧层的「去黄滤镜」",
+            "为什么本影边缘有一抹绿松石带？——臭氧层的「去黄滤镜」",
             x=0.08, y=0.962, ha="left", fontsize=16.5, fontweight="bold", color=INK,
         )
         fig.text(
             0.08, 0.910,
-            "相同大气密度、折射与气溶胶（OPAC 先验），锁定同一曝光（+9.8 EV），仅开关臭氧柱量（0 DU vs 300 DU）",
+            "相同大气密度、折射与气溶胶（OPAC 先验），锁定同一曝光（+9.5 EV），仅开关臭氧柱量（0 DU vs 300 DU）",
             fontsize=10.0, color=MUTED,
         )
 
@@ -439,8 +445,8 @@ def save_ozone_compare(res_opac, rgb_on, rgb_off, out_path: Path, cache: dict) -
         ax_l = fig.add_subplot(gs[0, 0])
         ax_r = fig.add_subplot(gs[0, 1])
         for ax, img, title, sub, title_col in [
-            (ax_l, moon_off, "关掉臭氧（0 DU）", "边缘冰蓝消失，月面过渡为单一橙黄", AMBER),
-            (ax_r, moon_on, "典型臭氧（300 DU）", "右侧本影边缘浮现清透冰蓝辉光", OZONE_BLUE),
+            (ax_l, moon_off, "关掉臭氧（0 DU）", "绿松石带消失，月面过渡为单一橙黄", AMBER),
+            (ax_r, moon_on, "典型臭氧（300 DU）", "右侧本影边缘浮现清透绿松石带", OZONE_BLUE),
         ]:
             ax.imshow(img, origin="upper")
             ax.set_xticks([])
@@ -457,7 +463,7 @@ def save_ozone_compare(res_opac, rgb_on, rgb_off, out_path: Path, cache: dict) -
 
         # Clean callout arrow in the upper-right dark space pointing to the icy-blue limb
         ax_r.annotate(
-            "冰蓝边缘带",
+            "绿松石带",
             xy=(436, 200), xytext=(390, 44),
             color="#c8e5ff", fontsize=9.6, fontweight="bold", ha="center",
             arrowprops=dict(arrowstyle="-|>", color="#8cc8ff", lw=1.4, connectionstyle="arc3,rad=-0.18"),
@@ -734,7 +740,7 @@ def save_shadow_profile_zh(res_opac, rgb_on, rgb_off, out_path: Path) -> None:
         axes[-1].set_xlabel("距地影轴距离（km）", fontsize=10.2, labelpad=6)
         fig.text(
             0.05, 0.025,
-            "*等亮度色度诊断将各半径亮度拉齐，只展示纯色相变化（可见 4300–4750 km 的冰蓝带），不代表真实明暗。",
+            "*等亮度色度诊断将各半径亮度拉齐，只展示纯色相变化（可见 4300–4750 km 的绿松石带），不代表真实明暗。",
             fontsize=8.5, color=MUTED,
         )
 

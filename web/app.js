@@ -16,8 +16,8 @@ const defaults={preset:'opac',du:300,aod:.013,rh:.5,ev:9.5,x_m:2860000,y_m:0};
 const state={...defaults};
 
 const SCENE_PRESETS=[
-  {id:'standard',label:'标准月全食（蓝边）',preset:'opac',du:300,aod:.013,rh:.5,x_m:2860000,y_m:0,ev:9.5},
-  {id:'no-ozone',label:'关掉臭氧（蓝边消失）',preset:'opac',du:0,aod:.013,rh:.5,x_m:2860000,y_m:0,ev:9.5},
+  {id:'standard',label:'标准月全食（绿松石带）',preset:'opac',du:300,aod:.013,rh:.5,x_m:2860000,y_m:0,ev:9.5},
+  {id:'no-ozone',label:'关掉臭氧（绿松石带消失）',preset:'opac',du:0,aod:.013,rh:.5,x_m:2860000,y_m:0,ev:9.5},
   {id:'blood-center',label:'食甚血月（本影中心）',preset:'opac',du:300,aod:.013,rh:.5,x_m:0,y_m:0,ev:11.5},
   {id:'volcanic',label:'高霾 / 火山灰暗月食',preset:'opac',du:300,aod:.08,rh:.8,x_m:1800000,y_m:0,ev:11.0},
   {id:'molecular',label:'纯分子大气',preset:'none',du:300,aod:.013,rh:.5,x_m:2860000,y_m:0,ev:9.5},

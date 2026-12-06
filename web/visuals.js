@@ -66,9 +66,11 @@ export async function loadLunarSurface(url = './moon_albedo.png', size = 560) {
 }
 
 /**
- * Draw the eclipsed Moon with spherical lunar albedo + regolith limb shading,
- * preserving identical exposure, common-channel highlight compression, and sRGB
- * encoding to kernel.js::draw.
+ * Draw the eclipsed Moon with spherical lunar albedo + regolith limb shading.
+ * Uses a strictly monotonic hue-preserving soft highlight shoulder above 0.60
+ * so bright lunar maria & highland texture is never mathematically cancelled out
+ * by a hard max-channel clamp (e.g. when ozone is turned off at locked EV),
+ * while preserving exact R:G:B chromaticity and linear response below 0.60.
  */
 export function drawLunarMoon(ctx, rgb, map, ev, surface) {
   const size = map.size;
@@ -95,10 +97,15 @@ export function drawLunarMoon(ctx, rgb, map, ev, surface) {
     const red = Math.max(0, rgb[i] * u + rgb[i + 3] * w) * mod;
     const green = Math.max(0, rgb[i + 1] * u + rgb[i + 4] * w) * mod;
     const blue = Math.max(0, rgb[i + 2] * u + rgb[i + 5] * w) * mod;
-    const scale = Math.max(1, red, green, blue);
-    bytes[offset] = encodeSrgb255(red / scale);
-    bytes[offset + 1] = encodeSrgb255(green / scale);
-    bytes[offset + 2] = encodeSrgb255(blue / scale);
+    const peak = Math.max(red, green, blue);
+    let k = 1;
+    if (peak > 0.6) {
+      const t = (peak - 0.6) / 1.4;
+      k = (0.6 + (0.4 * t) / (1 + t)) / peak;
+    }
+    bytes[offset] = encodeSrgb255(red * k);
+    bytes[offset + 1] = encodeSrgb255(green * k);
+    bytes[offset + 2] = encodeSrgb255(blue * k);
     bytes[offset + 3] = 255;
   }
   ctx.putImageData(image, 0, 0);
