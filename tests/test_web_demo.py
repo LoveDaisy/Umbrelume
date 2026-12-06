@@ -13,7 +13,10 @@ from eclipse.transport import Geometry, receiver_quadrature
 from tools.export_web_demo import (
     MAX_DATA_BYTES, export_site, pack_arrays, preset_columns, radius_grid, sha256,
 )
-from validation.check_web_demo import QuietHandler, await_ready, buffer_inventory, compare, parameter_cases
+from validation.check_web_demo import (
+    QuietHandler, await_ready, buffer_inventory, compare, evaluate_async, lazy_loading_checks,
+    parameter_cases, production, quantities,
+)
 
 
 @pytest.fixture(scope='module')
@@ -40,7 +43,7 @@ def unpack(site, descriptor):
 
 def test_export_contract_and_exact_sharing(exported):
     site, m = exported
-    assert m['schema_version'] == 1
+    assert m['schema_version'] == 2
     assert m['data_bytes'] <= MAX_DATA_BYTES
     assert buffer_inventory(m)['pass']
     common = unpack(site, m['common'])
@@ -54,17 +57,73 @@ def test_export_contract_and_exact_sharing(exported):
     for rh, value in m['rh_knots']:
         assert value == ft_growth_factor(rh)
     for name, p in m['presets'].items():
-        family = unpack(site, m['families'][p['family']])
-        assert family['components'].shape[1] == len(p['amplitudes']) == len(p['layers'])+2
-        assert family['index'].shape == family['weight'].shape
-        assert family['offsets'][-1] == len(family['index'])
-        assert np.all(family['weight'] >= 0)
-        assert family['outer'][-1] == 1
-        assert family['offsets'][-1] == family['offsets'][-2]  # Vacuum: no supported atmospheric ring.
+        descriptor = m['families'][p['family']]
+        family = unpack(site, descriptor)
+        grid = {k: common[v] for k, v in m['geometries'][descriptor['geometry']].items()}
+        assert set(family) == {'components', 'factors'}
+        assert family['components'].shape[1] == len(p['amplitudes'])-2 == len(p['layers'])
+        assert family['components'].shape[0] == len(grid['b'])
+        assert grid['components'].shape == (len(grid['b']), 2)
+        assert grid['index'].dtype == np.dtype('<u2')
+        ids = np.cumsum(grid['weightDelta'], dtype=np.int64)
+        assert ids.min() >= 0 and ids.max() < len(common['weight'])
+        assert grid['index'].shape == ids.shape
+        assert grid['offsets'][-1] == len(grid['index'])
+        assert np.all(common['weight'] >= 0)
+        assert common['weight'].dtype == np.dtype('<f4')
+        assert common['outer'][-1] == 1
+        assert grid['offsets'][-1] == grid['offsets'][-2]  # Vacuum: no supported atmospheric ring.
         if name.startswith('calibrated:'):
             assert p['kind'] == 'calibrated'
             assert p['provenance']['calibrated_not_physical_prior']
             assert p['provenance']['sha256']
+
+
+@pytest.fixture(scope='module')
+def compact_arrays(exported):
+    site, m = exported
+    return unpack(site, m['common']), {k: unpack(site, d) for k, d in m['families'].items()}
+
+
+@pytest.mark.parametrize(('preset', 'du', 'aod', 'rh'), [
+    ('none', 0, .013, .5), ('none', 600, .013, .5),
+    ('opac', 300, .013, .5), ('opac', 600, .2, .99), ('opac', 175, 0, .85),
+    ('opac-ft', 175, .03, .85), ('opac-ft', 0, .001, .5),
+    ('calibrated:june2011', 600, .013, .5),
+])
+def test_compact_precision_against_production(exported, compact_arrays, preset, du, aod, rh):
+    """Quantized bytes vs fresh production integration, with unchanged tolerances."""
+    from eclipse.color import finish_display
+    _, m = exported
+    c, families = compact_arrays
+    selected = m['presets']['none' if preset in ('opac', 'opac-ft') and aod == 0 else preset]
+    descriptor = m['families'][selected['family']]
+    a = families[selected['family']]
+    grid = {k: c[v] for k, v in m['geometries'][descriptor['geometry']].items()}
+    amplitudes = np.array(selected['amplitudes'][2:])
+    if preset in ('opac', 'opac-ft') and aod > 0:
+        amplitudes[0] = aod*ft_growth_factor(rh)
+    tau = grid['components'] @ (c['factors']*np.array([1., du])[:, None])
+    tau += (a['components']*amplitudes) @ a['factors']
+    nodes = np.exp(-tau)
+    weights = c['weight'][np.cumsum(grid['weightDelta'], dtype=np.int64)]
+    # Include inner umbra, boundary cells, and vacuum without duplicating the
+    # full 87-case real-browser gate in the lightweight pytest suite.
+    radii = np.array([0, 1_000_000, 2_860_000, 4_640_000, 6_000_000, 9_000_000])
+    indices = np.searchsorted(c['radius'], radii)
+    t = []
+    for i in indices:
+        lo, hi = grid['offsets'][i:i+2]
+        t.append(weights[lo:hi].astype(float) @ nodes[grid['index'][lo:hi]] + c['outer'][i])
+    t = np.array(t)
+    xyz = (t*c['reference']) @ c['cie']
+    rgb = xyz @ c['rgbMatrix'].T
+    xyz /= c['referenceXYZ'][1]
+    actual = dict(transmission=t, xyz=xyz, rgb=rgb, relativeY=xyz[:, 1],
+                  displays={str(ev): finish_display(rgb, ev) for ev in (-4, 0, 8, 12, 20)})
+    reference = production(dict(preset=preset, du=du, aod=aod, rh=rh), radii)
+    checks = quantities(actual, reference)
+    assert all(q['pass'] for q in checks.values()), checks
 
 
 def test_export_byte_determinism_and_only_out(exported, tmp_path):
@@ -103,6 +162,18 @@ def test_array_endian_offsets_and_finite_shape():
     assert fields['weights']['offset'] == 16
     assert raw[12:16] == b'\0'*4
     np.testing.assert_array_equal(np.frombuffer(raw, dtype='<f8', offset=16), [.125, .5])
+
+
+def test_compact_array_types_and_alignment():
+    values = {'index': np.array([1, 65535], dtype='<u2'),
+              'weightDelta': np.array([0, 10, -3], dtype='<i4'),
+              'weight': np.array([.125, .5], dtype='<f4')}
+    raw, fields = pack_arrays(values)
+    for name, a in values.items():
+        f = fields[name]
+        assert f['dtype'] == a.dtype.str
+        assert f['offset'] % 8 == 0
+        np.testing.assert_array_equal(np.frombuffer(raw, dtype=f['dtype'], offset=f['offset'], count=a.size), a)
 
 
 def test_geometry_invariance_is_scoped_to_active_grid_family():
@@ -192,8 +263,10 @@ def web_browser(exported):
             thread.join()
 
 
-@pytest.fixture
+@pytest.fixture(scope='module')
 def web_page(web_browser):
+    # Every use navigates before assertions; navigation resets all app state.
+    # Reuse the browser context to avoid paying its startup cost per URL case.
     browser, url = web_browser
     page = browser.new_page(viewport={'width': 1280, 'height': 900})
     errors = []
@@ -374,8 +447,67 @@ def test_url_fixed_preset_retains_inactive_settings_across_reload(web_page, expo
     assert page.evaluate('Array.from(demo.field.transmission)') == transmission
 
 
+def test_lazy_worker_loading_cache_and_failures(web_browser, exported):
+    browser, url = web_browser
+    checks = lazy_loading_checks(browser, url, exported[1])
+    assert all(checks.values()), checks
+
+
+@pytest.mark.parametrize('query', ['?preset=none', '?preset=opac-ft', '?aod=0'])
+def test_initial_url_fetches_only_active_family(web_browser, exported, query):
+    browser, url = web_browser
+    _, m = exported
+    context = browser.new_context()
+    requested = []
+    context.on('request', lambda request: requested.append(request.url.rsplit('/', 1)[-1])
+               if '/data/' in request.url else None)
+    try:
+        page = context.new_page()
+        page.goto(url+query)
+        await_ready(page)
+        preset = 'opac-ft' if query == '?preset=opac-ft' else 'none'
+        descriptor = m['families'][m['presets'][preset]['family']]
+        assert sorted(requested) == sorted([Path(m['common']['file']).name, Path(descriptor['file']).name])
+    finally:
+        context.close()
+
+
+def test_kernel_lazy_inflight_cache_and_manifest_rejection(web_page):
+    page = open_experiment(web_page, '')
+    result = evaluate_async(page, '''async()=>{
+        const {loadSite,selectFamily,validateManifest}=await import('./kernel.js');
+        const fetched=[],original=window.fetch;
+        window.fetch=(url,...args)=>{fetched.push(String(url));return original(url,...args);};
+        try {
+            const data=await loadSite(new URL('./',location.href));
+            const initial=Object.keys(data.families);
+            const key=data.manifest.presets['opac-ft'].family;
+            const [a,b]=await Promise.all([selectFamily(data,key),selectFamily(data,key)]);
+            const cached=await selectFamily(data,key);
+            const rejected=[];
+            for(const mutate of [
+                m=>{m.schema_version=1;},
+                m=>{m.common.fields.weight.dtype='<f8';},
+                m=>{m.common.fields.weightDelta={shape:[1],dtype:'<i4',offset:0,byteLength:4};},
+                m=>{m.families[key].geometry='missing';},
+                m=>{m.families[key].fields.components.shape[0]++;},
+            ]) {
+                const manifest=structuredClone(data.manifest);mutate(manifest);
+                try{validateManifest(manifest);rejected.push(false);}catch{rejected.push(true);}
+            }
+            return {initial,defaultKey:data.manifest.presets.opac.family,
+                fetched:fetched.filter(u=>u.includes('/data/')).length,
+                shared:a===b&&b===cached,rejected};
+        } finally {window.fetch=original;}
+    }''')
+    assert result['initial'] == [result['defaultKey']]
+    assert result['fetched'] == 3  # common, OPAC, FT; concurrent/cached FT is one fetch.
+    assert result['shared'] and all(result['rejected'])
+
+
 def test_default_startup_does_not_rewrite_url(web_page):
     page = open_experiment(web_page, '')
+    assert page.evaluate('''Object.values(demo.common).every(a=>a.byteLength===a.buffer.byteLength)''')
     page.wait_for_timeout(350)
     assert page.url == web_page[1]
     assert page.evaluate('urlReplacements.length') == 0
